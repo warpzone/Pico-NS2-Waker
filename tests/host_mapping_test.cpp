@@ -382,8 +382,8 @@ void test_pro2_gameplay()
             data[1+16*side] = 0x70;
             const unsigned high_amplitude = band ? 512u : 0u;
             const unsigned low_amplitude = band ? 0u : 512u;
-            const uint64_t op = 481u | (uint64_t(high_amplitude) << 10u) |
-                (uint64_t(385u) << 20u) | (uint64_t(low_amplitude) << 30u);
+            const uint64_t op = 480u | (uint64_t(high_amplitude) << 10u) |
+                (uint64_t(384u) << 20u) | (uint64_t(low_amplitude) << 30u);
             for (unsigned t = 0; t < 3; ++t)
                 for (unsigned b = 0; b < 5; ++b)
                     data[2+16*side+5*t+b] = uint8_t(op >> (8*b));
@@ -471,7 +471,7 @@ void test_pro2_continuous_stream()
         uint8_t data[33] = {2};
         data[1] = uint8_t(0x40 | slices << 4);
         for (unsigned i = 0; i < slices; ++i) {
-            data[2 + 5*i] = 129; // frequency code 385 = 160 Hz
+            data[2 + 5*i] = 128; // frequency code 384 = 160 Hz
             data[3 + 5*i] = 1;
             data[4 + 5*i] = 8;
         }

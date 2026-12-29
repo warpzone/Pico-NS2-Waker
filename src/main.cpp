@@ -148,6 +148,7 @@ struct LightbarColor {
 
 constexpr LightbarColor kProLightbarColor{0, 200, 80};
 constexpr LightbarColor kPro2LightbarColor{0, 80, 255};
+constexpr LightbarColor kChargingLightbarColor{0, 220, 255};
 constexpr LightbarColor kBatteryHalfLightbarColor{255, 160, 0};
 constexpr LightbarColor kBatteryLowLightbarColor{255, 0, 0};
 
@@ -166,7 +167,9 @@ void set_mode_lightbar_color()
 
 void update_dualsense_lightbar(const PlayStationInput &input)
 {
-    if (input.battery.percent >= 0 && input.battery.percent <= 30) {
+    if (input.battery.charging) {
+        set_dualsense_lightbar_color(kChargingLightbarColor);
+    } else if (input.battery.percent >= 0 && input.battery.percent <= 30) {
         set_dualsense_lightbar_color(kBatteryLowLightbarColor);
     } else if (input.battery.percent <= 60 && input.battery.percent >= 0) {
         set_dualsense_lightbar_color(kBatteryHalfLightbarColor);

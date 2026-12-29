@@ -45,7 +45,7 @@ remain available as clear extension points at the DSP input/output boundary.
 
 ## Switch 1 report decoding
 
-The Switch 1 input adapter in `src/pro2_gamepad.cpp` is an independent
+The Switch 1 input adapter in `src/switch_haptics_input.cpp` is an independent
 implementation of the packed report interpretation and state transitions. Its
 behavior was compared with MissionControl's public `SwitchHdRumbleDecoder`
 implementation ([source](https://github.com/ndeadly/MissionControl/blob/master/mc_mitm/source/controllers/switch_hd_rumble_decoder.cpp),
@@ -71,11 +71,11 @@ low/high `HapticSample` order. The report samples are queued and submitted at
 slots are preserved. Submitting all three immediately would make Switch 2
 Mode 2 choose a single peak for the entire block.
 
-Frequency decoding uses `10 * 2^((code - 1) / 96)`, matching Switch 2
-implementations that use `round(1 + 96 * log2(hz / 10))` (for example, code
-385 is 160 Hz). The pinned RenHDrum encoder currently computes
-`round(96 * log2(hz / 10))` without the `+1`, so its generated code can differ
-by one from that Switch 2 mapping. This is an upstream encoder/reference
-discrepancy; the firmware decoder follows the received Switch 2 code mapping.
-Amplitude is preserved as the full 10-bit normalized value. RenHDrum's Mode 2
-curve applies its own near-zero threshold and output shaping.
+Frequency decoding in `src/switch_haptics_input.cpp` now inverts the pinned
+RenHDrum `freq_code` mapping: `10 * 2^(code / 96)` (code 384 = 160 Hz; code
+480 = 320 Hz). Only codes 0..511 are accepted, matching the range emitted by
+the pinned encoder. RenHDrum notes that the meaning of bit 9 above this range
+has not been measured; reports containing such a frequency code are rejected
+instead of treating the flag or unknown value as frequency. Amplitude is
+preserved as the full 10-bit normalized value. RenHDrum's Mode 2 curve applies
+its own near-zero threshold and output shaping.

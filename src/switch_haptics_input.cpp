@@ -7,6 +7,8 @@ namespace switchbridge {
 
 namespace {
 
+constexpr unsigned kPro2MaxFrequencyCode = 511;
+
 struct DecodedRumbleSide {
     uint16_t low[3]{};
     uint16_t high[3]{};
@@ -238,16 +240,23 @@ bool SwitchHapticsDecoder::decode_hd_rumble2(
             const unsigned low_code = (word >> 20u) & 1023u;
             const unsigned low_amplitude = (word >> 30u) & 1023u;
 
-            // Switch 2 uses 1 + 96*log2(hz/10), so invert with code - 1.
+            // The pinned RenHDrum Pro 2 encoder emits frequency codes 0..511.
+            // The meaning of bit 9 above that range is not established, so do
+            // not interpret those values as ordinary frequencies.
+            if (high_code > kPro2MaxFrequencyCode ||
+                low_code > kPro2MaxFrequencyCode) {
+                sample_count = 0;
+                return false;
+            }
+
+            // Invert RenHDrum's freq_code: round(96*log2(hz/10)).
             // Keep the full encoded amplitude; the DSP applies its own Mode 2
-            // threshold and output limits. RenHDrum currently only emits
-            // frequency codes through 511, but higher input codes are valid
-            // 10-bit fields and the DSP clamps the resulting frequency.
+            // threshold and output limits.
             next.tone[side][0] = {
-                10.f * std::exp2((static_cast<int>(low_code) - 1) / 96.f),
+                10.f * std::exp2(low_code / 96.f),
                 low_amplitude / 1023.f};
             next.tone[side][1] = {
-                10.f * std::exp2((static_cast<int>(high_code) - 1) / 96.f),
+                10.f * std::exp2(high_code / 96.f),
                 high_amplitude / 1023.f};
         }
     }
