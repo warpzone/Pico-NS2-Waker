@@ -1,0 +1,41 @@
+name: DualSense Pro 2 waveform build
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Pico SDK and Arm toolchain
+        run: ./tools/setup-pico-windows.ps1
+
+      - name: Run host tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./tools/test-host.ps1
+
+      - name: Build Pico 2 W firmware
+        run: |
+          ./tools/build.ps1
+          . "$env:USERPROFILE\.switchbridge-build\env.ps1"
+          arm-none-eabi-size build/pico2_w/switchbridge.elf
+          New-Item -Type Directory build/kit
+          Copy-Item build/pico2_w/switchbridge.uf2 build/kit/
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: switchbridge-pico2_w-${{ github.sha }}
+          path: build/kit/
+          if-no-files-found: error
