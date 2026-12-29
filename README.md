@@ -1,112 +1,95 @@
-[한국어 README](README.ko.md)
+# Pico 2 W DualSense → Switch Pro / Switch 2 Pro
 
-# Pico Nintendo Switch 2 Waker Dongle
+このファームウェアは、Bluetooth 接続した DualSense の入力を USB 経由で Switch に渡す Pico 2 W 用ドングルです。USB 側では初代 Pro コントローラーまたは Switch 2 Pro コントローラーとして動作し、DualSense 接続時は Switch 2 Pro モードで起動します。
 
-Firmware for using supported controllers on Nintendo Switch 1/2 with a Raspberry Pi Pico 2 W.  
-Any supported controller can wake a Nintendo Switch 2 from sleep. (※Switch 1 wake is not supported.)
+## 対応範囲
 
-Supported controllers:
+- 入力元: DualSense 1台。Bluetooth でドングルと接続します。
+- USB 接続先: 初代 Switch Pro Controller モード、または Switch 2 Pro Controller モード。モードは DualSense のボタン操作で切り替えます。
+- Switch 2 のスリープ復帰に対応します。Switch 2 との USB ペアリングで本体情報を記録した後、DualSense の PS ボタンで復帰できます。
+- 初代 Pro モードと Pro 2 モードの両方でボタン、方向キー、スティック、トリガー、モーション入力を送ります。
+- USB Audio インターフェイスはどちらのモードにもありません。DualSense のマイク、スピーカー、3.5 mm 端子の音声を Switch に中継しません。
+- Pro 2 モードの C ボタンは DualSense のマイクミュートボタンで操作します。DualSense に GL/GR 背面ボタンはないため、背面ボタン入力はありません。
+- 対応する振動出力先は DualSense です。アダプティブトリガーと HD Haptics+ スピーカー出力は扱いません。
 
-| Controller | Notes |
-| --- | --- |
-| DualSense | Supports DualSense mic and 3.5mm audio |
-| DualShock 4 | - |
-| Nintendo Switch Pro Controller 1/2 | - |
-| Steam Controller | Bluetooth mode (Steam + L1 + B) |
-| Xbox Bluetooth | Xbox One S Controller and Xbox Elite 2 tested. Others are unverified. |
+## ボタンと入力
 
-Credits:  
-[ataradov/usb-sniffer](https://github.com/ataradov/usb-sniffer) and [homewsn/blesniff](https://github.com/homewsn/blesniff) were a great help in analyzing controller behavior.  
-This project is heavily inspired by [awalol/DS5Dongle](https://github.com/awalol/DS5Dongle) and references its DualSense implementation extensively.
+DualSense の基本配置は Switch の Pro コントローラーに合わせています。
 
-## What It Does
+| DualSense | Switch 側 |
+|---|---|
+| × / ○ / □ / △ | B / A / Y / X |
+| L1 / R1、L2 / R2 | L / R、ZL / ZR |
+| Create / Options | − / + |
+| L3 / R3 | 左スティック押し込み / 右スティック押し込み |
+| PS / タッチパッド押し込み | Home / Capture |
+| 方向キー、左右スティック | 対応する方向キー、左右スティック |
+| ジャイロ、加速度 | コントローラーのモーション入力 |
+| マイクミュート（Pro 2 モード） | C |
 
-- Makes each controller appear as a `Nintendo Switch Pro Controller`.
-- Can wake a Nintendo Switch 2 from sleep.
+バッテリー残量、充電中、外部電源の状態もコントローラー情報に載せます。
 
-https://github.com/user-attachments/assets/dea20fe9-8edf-4bef-8fdd-d5cd34437783
-- Supports motion controls and rumble. Xbox controllers do not support motion controls.
-- Lets you use the DualSense 3.5 mm jack on Switch 1/2. You can also use the DualSense microphone on Switch 2.
+DualSense のライトバーは Pro 2 モードで青、初代 Pro モードで深緑（0, 200, 80）に点灯します。電池残量が30%以下では赤、31〜60%では黄橙に変わります。
 
-https://github.com/user-attachments/assets/225a063a-80ea-4c13-8344-486e1939610d
-- As a side benefit, it lets you use a Switch 2 Pro Controller wirelessly with a Switch 1 or PC. It is recognized as a Pro Controller 1.
+## 振動
 
-https://github.com/user-attachments/assets/a7da5a1b-848a-4aae-9a14-d3d722f3f5a4
+- **初代 Pro モード:** Switch の左右 HD Rumble を本ファームウェアの入力アダプターで復号し、RenHDrum の通常振幅カーブを使う DualSense DSP へ渡します。
+- **Pro 2 モード:** Switch 2 の HD Rumble 2 レポートを最大3サンプル単位で復号し、RenHDrum の Switch 2 Mode 2 カーブを使う同じ DualSense DSP へ渡します。
+- DSP は48 kHzで左右独立の振動PCMを生成し、Bluetooth用3 kHz PCMとDualSenseレポートに変換します。Pro 2 の番号指定 UI 振動は内蔵波形による近似です。
+- Switch と DualSense の振動機構は異なるため、触感や強さが完全に一致するものではありません。
 
-## Requirements
+## RenHDrum クレジット
 
-- Raspberry Pi Pico 2 W
-- Sony DualSense controller, DualShock 4, Nintendo Switch Pro Controller 1, Steam Controller, or Xbox Bluetooth controller
-- Micro USB cable for connecting the Pico 2 W to the Switch/PC
-- Firmware file from the [latest GitHub Release](https://github.com/david419kr/wake-NS2-dongle/releases/latest)
+DualSense の振幅処理、ターゲット更新、48 kHz DSP、Bluetooth PCM変換は RenHDrum の実装を構造に沿って移植しています。Switch 1／Switch 2 の入力レポート解析は RenHDrum に同じ受信デコーダーがないため、このファームウェア側のアダプターです。対応範囲と更新時の照合箇所は [RENHDRUM_PORTING.md](RENHDRUM_PORTING.md) に記載しています。RenHDrum コアの MIT ライセンス表示は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に記載しています。
 
-## Installing Firmware
+HD Rumble by RenHDrum (Three-Dola), https://github.com/trzz1214/RenHDrum
 
-1. Hold the BOOTSEL button on the Pico 2 W while connecting it to your PC over USB.
-2. Download `switchbridge.uf2` from the [latest GitHub Release](https://github.com/david419kr/wake-NS2-dongle/releases/latest).
-3. Copy `switchbridge.uf2` to the USB drive that appears on your PC.
-4. After the copy finishes, the Pico 2 W will reboot automatically.
+参照スナップショット: RenHDrum `main` の [546460844ae0c29d702849a2982ef76ad7a3afb0](https://github.com/trzz1214/RenHDrum/commit/546460844ae0c29d702849a2982ef76ad7a3afb0)（2026-12-26）。
 
-If this firmware is already installed, you can click BOOTSEL 4 times to enter USB drive mode.
+## 書き込み
 
-## Pairing
+1. [GitHub Actions のビルド実行一覧](https://github.com/warpzone/Pico-NS2-Waker/actions/workflows/build-uf2.yml)から成功した **DualSense Pro 2 waveform build** を開きます。
+2. `switchbridge-pico2_w-<commit>` アーティファクトの ZIP をダウンロードして展開します。
+3. Pico 2 W の BOOTSEL を4回クリックします。USB ドライブが出なければ BOOTSEL を押したまま USB ケーブルを接続します。
+4. ZIP 内の `switchbridge.uf2` を USB ドライブへコピーします。コピー後、Pico は自動で再起動します。
 
-1. Connect the Pico 2 W to the Switch.
-2. When the Pico 2 W LED is blinking, it is waiting for a controller connection.
-3. Put each controller into Bluetooth pairing mode.
-4. Once connected, the Pico 2 W LED stays on and the Switch shows a `Pro Controller`.
+## DualSense の接続とモード切り替え
 
-After pairing once, the same controller will reconnect when powered on.
+初回は DualSense の Create と PS を長押ししてペアリングモードにし、ドングルが接続するまで待ちます。リンクキーは保存され、以降は通常自動再接続します。ドングルには DualSense 1台を同時接続して使用します。
 
-## Nintendo Switch 2 Wake
+PS を押したままタッチパッドをクリックし、PS を離すとモード操作を実行します。PS は入力として送られ、組み合わせに使ったタッチパッドクリックは Capture 入力にしません。
 
-The first time, connect the Pico 2 W to USB while the Switch 2 is powered on. The wake information needed for Switch 2 wake will be saved.
+| タッチパッドクリック | 動作 |
+|---:|---|
+| 1回 | 初代 Switch Pro Controller として USB 再接続 |
+| 2回 | Switch 2 Pro Controller として USB 再接続 |
+| 3回 | Switch 2 の強制復帰を試行（本体情報の記録が必要） |
 
-1. Turn on the Switch 2. While it is powered on, connect the Pico 2 W to the Switch 2.
-2. After that, press PS/Home/Steam/Xbox on the controller to wake the Switch 2.
+通常は Pro 2 モードのまま使います。モード切り替え後、Switch 側でコントローラーが再認識されるまで待ってください。
 
-The Bluetooth connection disconnects once when the Switch 2 wakes, so you may need to press PS/Home/Steam/Xbox once again. Depending on the controller model, it may reconnect automatically without any extra button input.
+## Switch 2 のスリープ復帰
 
-Switch 1 wake is not supported.
+Switch 2 の電源が入った状態でドングルを USB 接続してペアリングを行うと、復帰に使う本体情報を記録します。登録後は、スリープから1秒以上経ってから DualSense の PS を押します。ドックなどの USB 状態により通常の復帰が始まらない場合は、PS を押したままタッチパッドを3回クリックして強制復帰を試せます。強制復帰中に接続が切れた場合は、Switch 2 が起動してから PS を押して再接続します。
 
-## Controller-Specific Mappings
+Switch 1 のスリープ復帰には対応しません。
 
-| Controller | Behavior |
-| --- | --- |
-| DualSense / DS4 | Touchpad click is recognized as the screenshot Capture button. |
-| Xbox Controller | Pressing Back/View + Menu together is recognized as screenshot Capture. |
-| Steam Controller | Left touchpad is recognized as an 8-way D-pad, right touchpad as right stick, and the QAM (...) button as screenshot Capture. |
-| Steam Controller | To remap L4/R4/L5/R5, hold the exact center click of the left touchpad, press the back button to remap, then press the button to assign. |
-| Switch 2 Pro Controller | To remap GL/GR, hold the C button, press the back button to remap, then press the button to assign. |
+## BOOTSEL ボタンと LED
 
-## Audio
+クリック数はクリック後およそ0.5秒待って確定します。長押しは約1.5秒です。
 
-- Plug earphones or a headset into the DualSense to use it as a Switch/PC audio output device.
-- Unplugging the earphones/headset removes the audio output device, while controller and microphone functions keep working.
-- The DualSense microphone is exposed as a USB microphone while the controller is connected.
-- Pressing the DualSense microphone mute button mutes the microphone and turns on the DualSense mute LED.
+| BOOTSEL 操作 | 動作 |
+|---|---|
+| 1回クリック | 通常 LED の点灯を切り替え。設定は保存されます |
+| 2回クリック | 接続中のコントローラーを切断。未接続なら Bluetooth 探索を再開 |
+| 3回クリック | ファームウェアを再起動 |
+| 4回クリック | UF2 書き込み用 USB ドライブで再起動 |
+| 1.5秒以上長押し | 保存済み Bluetooth ペアリングを削除 |
 
-The USB connection may briefly reconnect when the audio device changes. This is normal.
+通常 LED の点滅はコントローラー未接続、点灯は接続中を示します。LED 表示は1回クリックで無効にもできます。
 
-## BOOTSEL Button
+## ビルド
 
-The Pico 2 W BOOTSEL button can be used for these actions.
-
-| Action | Behavior |
-| --- | --- |
-| 1 click | Toggle LED display on/off. This setting is remembered after power-off. |
-| 2 clicks | Disconnect the current controller, or start a 30-second pairing scan if no controller is connected |
-| 3 clicks | Reboot the firmware |
-| 4 clicks | Reboot into USB drive mode |
-| Long press | Delete saved controller pairings |
-
-## LED Status
-
-- Blinking: waiting for a controller
-- On: controller connected
-- 6 flashes: saved pairings deleted
-
-## Building
+Windows PowerShell でリポジトリを開き、次を実行します。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\setup-pico-windows.ps1
@@ -114,34 +97,4 @@ powershell -ExecutionPolicy Bypass -File tools\test-host.ps1
 powershell -ExecutionPolicy Bypass -File tools\build.ps1
 ```
 
-After building, the firmware file is created here:
-
-```text
-build\pico2_w\switchbridge.uf2
-```
-
-## Troubleshooting
-
-- If the controller does not appear on the Switch, make sure the controller is connected to the Pico 2 W. While no Bluetooth controller is connected, the controller device is not exposed except for the short Switch 2 Pro registration handshake.
-- To connect a different controller, click BOOTSEL 2 times to disconnect the current controller, then pair the new controller.
-- If automatic reconnection gets stuck, long-press BOOTSEL to delete saved pairings, then pair again.
-- If audio output does not appear while using DualSense, make sure earphones or a headset are plugged into the DualSense 3.5 mm jack.
-
-### If Switch 2 wake does not work
-
-In normal use, no manual setup is required. If the Switch 2 still does not wake after pairing the controller and connecting to the Switch 2, try forcing the wake registration manually as a troubleshooting step.
-
-1. Pair the controller with the Pico 2 W and connect the Pico 2 W to the Switch 2.
-2. Enter manual registration mode.
-
-| Controller | Action |
-| --- | --- |
-| DualSense / DS4 | Hold PS and click the touchpad twice. |
-| Switch Pro Controller 1/2 | Hold Home and press Capture twice. |
-| Steam Controller | Hold Steam and press the QAM (...) button twice. |
-| Xbox Controller | Hold Xbox and press Back/View twice. |
-
-3. It briefly reconnects as a `Switch 2 Pro Controller`, then automatically returns to normal mode after the Switch 2 recognizes this controller.
-
-4. Put the Switch 2 into sleep mode.
-5. Press PS/Home/Steam/Xbox on the controller to wake the Switch 2.
+UF2 は `build\pico2_w\switchbridge.uf2` に生成されます。元プロジェクトの多機種対応版については [README.upstream.md](README.upstream.md) を参照してください。
