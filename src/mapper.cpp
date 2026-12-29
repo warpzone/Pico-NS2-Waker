@@ -85,6 +85,17 @@ SwitchProState map_playstation_to_switch(const PlayStationInput &input,
 {
     SwitchProState out{};
 
+    const auto &battery = input.battery;
+    if (battery.percent >= 0) {
+        // Switch levels: critical, low, normal, high, full. Only report
+        // full when the controller actually reports 100%.
+        const int level = battery.percent <= 5 ? 0 : battery.percent <= 30 ? 1 :
+                          battery.percent <= 60 ? 2 : battery.percent < 100 ? 3 : 4;
+        out.battery_connection = static_cast<uint8_t>(
+            (level << 5) | (battery.charging ? 0x10 : 0) |
+            (battery.external_power ? 1 : 0));
+    }
+
     out.left_x = axis8_to_switch12(input.left_x);
     out.left_y = static_cast<uint16_t>(
         kSwitchStickAxisMax - axis8_to_switch12(input.left_y));

@@ -29,9 +29,9 @@ constexpr uint8_t kFeatureSticks = 0x02u;
 constexpr uint8_t kFeatureImu = 0x04u;
 constexpr uint8_t kFeatureMouse = 0x10u;
 constexpr uint8_t kFeatureRumble = 0x20u;
-// We register as a button/stick/trigger only controller: no IMU/rumble lanes.
+// Gameplay features supported on the wired Pro 2 interface.
 constexpr uint8_t kFeaturesDefault =
-    static_cast<uint8_t>(kFeatureButtons | kFeatureSticks);
+    static_cast<uint8_t>(kFeatureButtons | kFeatureSticks | kFeatureImu | kFeatureRumble);
 
 constexpr uint8_t kCommandAck1 = 0x78u;
 constexpr uint16_t kBatteryVolts = 3800u;
@@ -369,6 +369,11 @@ bool procon2_is_handshake_request(const uint8_t *data, std::size_t size)
     return data[1] == kProcon2DirHostRequest;
 }
 
+uint8_t procon2_features()
+{
+    return g_feature_flags & kFeaturesDefault;
+}
+
 void procon2_handshake_reset()
 {
     std::memset(g_ltk_wire, 0, sizeof(g_ltk_wire));
@@ -510,8 +515,8 @@ Procon2Reply procon2_build_reply(const uint8_t *request, std::size_t size,
         break;
 
     case 0x0cu: {
-        // Feature negotiation. We only ever advertise button/stick support.
-        uint8_t flags = size >= 9u ? request[8] : 0u;
+        // Report only features available in this build.
+        uint8_t flags = size >= 9u ? request[8] & kFeaturesDefault : 0u;
         switch (sub) {
         case 0x01u: {
             uint8_t info[8];
@@ -522,6 +527,7 @@ Procon2Reply procon2_build_reply(const uint8_t *request, std::size_t size,
         }
         case 0x02u:
             g_feature_mask = flags;
+            g_feature_flags = flags;
             response_len = 12u;
             break;
         case 0x03u:

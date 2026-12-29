@@ -49,6 +49,15 @@ void parse_common_buttons(PlayStationInput &parsed, const uint8_t *buttons)
     add_button(parsed.buttons, buttons[2], 0x02, kPsTouchpadClick);
 }
 
+BatteryStatus ds4_battery(uint8_t status)
+{
+    const int level = status & 0x0f;
+    const bool powered = (status & 0x10) != 0;
+    if (powered && level == 11) return {100, false, true};
+    if (level > 10) return {};
+    return {level == 10 ? 100 : level * 10 + 5, powered, powered};
+}
+
 bool parse_full_report(const uint8_t *wire, std::size_t size,
                        PlayStationInput &out)
 {
@@ -57,6 +66,7 @@ bool parse_full_report(const uint8_t *wire, std::size_t size,
     }
 
     PlayStationInput parsed{};
+    parsed.battery = ds4_battery(wire[32]);
     parsed.left_x = wire[3];
     parsed.left_y = wire[4];
     parsed.right_x = wire[5];
@@ -65,9 +75,10 @@ bool parse_full_report(const uint8_t *wire, std::size_t size,
     parsed.l2 = wire[10];
     parsed.r2 = wire[11];
 
+    // Match DualSense: the second gyro sample is yaw (Switch Z).
     parsed.gyro_x = read_le_i16(wire + 15);
-    parsed.gyro_y = read_le_i16(wire + 17);
-    parsed.gyro_z = read_le_i16(wire + 19);
+    parsed.gyro_z = read_le_i16(wire + 17);
+    parsed.gyro_y = read_le_i16(wire + 19);
     parsed.accel_x = read_le_i16(wire + 21);
     parsed.accel_y = read_le_i16(wire + 23);
     parsed.accel_z = read_le_i16(wire + 25);
@@ -106,6 +117,7 @@ bool parse_usb_shaped_report(const uint8_t *wire, std::size_t size,
     }
 
     PlayStationInput parsed{};
+    if (size > 30u) parsed.battery = ds4_battery(wire[30]);
     parsed.left_x = wire[1];
     parsed.left_y = wire[2];
     parsed.right_x = wire[3];
@@ -114,9 +126,10 @@ bool parse_usb_shaped_report(const uint8_t *wire, std::size_t size,
     parsed.l2 = wire[8];
     parsed.r2 = wire[9];
 
+    // Match DualSense: the second gyro sample is yaw (Switch Z).
     parsed.gyro_x = read_le_i16(wire + 13);
-    parsed.gyro_y = read_le_i16(wire + 15);
-    parsed.gyro_z = read_le_i16(wire + 17);
+    parsed.gyro_z = read_le_i16(wire + 15);
+    parsed.gyro_y = read_le_i16(wire + 17);
     parsed.accel_x = read_le_i16(wire + 19);
     parsed.accel_y = read_le_i16(wire + 21);
     parsed.accel_z = read_le_i16(wire + 23);

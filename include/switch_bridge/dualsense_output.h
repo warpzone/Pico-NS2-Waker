@@ -23,9 +23,9 @@ public:
     void reset();
     void apply_haptics(const HapticCommand &command);
     void clear_motors();
-    void set_mic_muted(bool muted);
+    void select_waveform_haptics();
+    bool set_lightbar_color(uint8_t red, uint8_t green, uint8_t blue);
     bool motors_active() const;
-    bool mic_muted() const;
     void copy_state_block(uint8_t *out, std::size_t size) const;
 
     DualSenseBtOutputReport build_report(uint8_t sequence) const;

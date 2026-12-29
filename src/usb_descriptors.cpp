@@ -1,7 +1,5 @@
 #include "switch_bridge/usb_descriptors.h"
 
-#include "switch_bridge/debug_flags.h"
-
 #include "bsp/board_api.h"
 #include "tusb.h"
 
@@ -14,13 +12,8 @@ namespace {
 enum {
     kItfHid = 0,
     kItfSwitch2Vendor = 1,
-    kItfAudioControl = 1,
-    kItfAudioSpeaker = 2,
-    kItfAudioMicHeadset = 3,
     kItfTotalHidOnly = 1,
     kItfTotalSwitch2Registration = 2,
-    kItfTotalMicOnly = 3,
-    kItfTotalHeadset = 4,
 };
 
 enum {
@@ -31,22 +24,13 @@ enum {
 
 constexpr uint8_t kEndpointHid = 0x01;
 constexpr uint8_t kEndpointSwitch2Vendor = 0x02;
-constexpr uint8_t kEndpointAudioOut = 0x02;
-constexpr uint8_t kEndpointAudioIn = 0x83;
 
-constexpr uint16_t kAudioOutPacketSize = 196;
-constexpr uint16_t kAudioInPacketSize = 196;
 constexpr uint16_t kConfigLenHidOnly =
     TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN;
 constexpr uint16_t kConfigLenSwitch2Registration =
     TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN + TUD_VENDOR_DESC_LEN;
-constexpr uint16_t kConfigLenMicOnly =
-    TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN + 101;
-constexpr uint16_t kConfigLenHeadset =
-    TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN + 185;
 
 UsbControllerPersona g_controller_persona = UsbControllerPersona::SwitchPro;
-UsbAudioPersona g_audio_persona = UsbAudioPersona::HidOnly;
 
 uint8_t const kSwitchProHidReportDescriptor[] = {
     0x05,0x01,0x15,0x00,0x09,0x04,0xa1,0x01,0x85,0x30,0x05,0x01,0x05,0x09,0x19,0x01,
@@ -62,12 +46,6 @@ uint8_t const kSwitchProHidReportDescriptor[] = {
     0x81,0x03,0x85,0x01,0x09,0x03,0x75,0x08,0x95,0x3f,0x91,0x83,0x85,0x10,0x09,0x04,
     0x75,0x08,0x95,0x3f,0x91,0x83,0x85,0x80,0x09,0x05,0x75,0x08,0x95,0x3f,0x91,0x83,
     0x85,0x82,0x09,0x06,0x75,0x08,0x95,0x3f,0x91,0x83,
-#if SWITCHBRIDGE_ENABLE_BT_DEBUG_TOOLS
-    0x85,0x7c,0x09,0x7c,0x75,0x08,0x95,0x3f,0xb1,0x02,
-    0x85,0x7d,0x09,0x7d,0x75,0x08,0x95,0x3f,0xb1,0x02,
-    0x85,0x7e,0x09,0x7e,0x75,0x08,0x95,0x3f,0xb1,0x02,
-    0x85,0x7f,0x09,0x7f,0x75,0x08,0x95,0x3f,0xb1,0x02,
-#endif
     0xc0,
 };
 
@@ -139,142 +117,9 @@ uint8_t const kSwitch2RegistrationConfigurationDescriptor[] = {
                           0x80 | kEndpointSwitch2Vendor, 64),
 };
 
-uint8_t const kMicOnlyConfigurationDescriptor[] = {
-    TUD_CONFIG_DESCRIPTOR(1, kItfTotalMicOnly, 0, kConfigLenMicOnly,
-                          TUSB_DESC_CONFIG_ATT_SELF_POWERED, 500),
-    TUD_HID_INOUT_DESCRIPTOR(kItfHid, 0, HID_ITF_PROTOCOL_NONE,
-                             sizeof(kSwitchProHidReportDescriptor),
-                             kEndpointHid, 0x80 | kEndpointHid, 64, 8),
-
-    0x09, TUSB_DESC_INTERFACE,
-    kItfAudioControl, 0x00, 0x00,
-    TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, AUDIO_FUNC_PROTOCOL_CODE_UNDEF,
-    0x00,
-
-    0x09, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_HEADER,
-    0x00, 0x01, 0x28, 0x00, 0x01, kItfAudioSpeaker,
-
-    0x0c, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_INPUT_TERMINAL,
-    0x04, 0x02, 0x04, 0x00,
-    0x02, 0x03, 0x00, 0x00, 0x00,
-
-    0x0a, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_FEATURE_UNIT,
-    0x05, 0x04, 0x01, 0x03, 0x00, 0x00, 0x00,
-
-    0x09, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_OUTPUT_TERMINAL,
-    0x06, U16_TO_U8S_LE(AUDIO_TERM_TYPE_USB_STREAMING), 0x04, 0x05, 0x00,
-
-    0x09, TUSB_DESC_INTERFACE,
-    kItfAudioSpeaker, 0x00, 0x00,
-    TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_STREAMING, AUDIO_FUNC_PROTOCOL_CODE_UNDEF,
-    0x00,
-
-    0x09, TUSB_DESC_INTERFACE,
-    kItfAudioSpeaker, 0x01, 0x01,
-    TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_STREAMING, AUDIO_FUNC_PROTOCOL_CODE_UNDEF,
-    0x00,
-
-    0x07, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AS_INTERFACE_AS_GENERAL,
-    0x06, 0x01, U16_TO_U8S_LE(AUDIO10_DATA_FORMAT_TYPE_I_PCM),
-
-    0x0b, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AS_INTERFACE_FORMAT_TYPE,
-    AUDIO10_FORMAT_TYPE_I, 0x02, 0x02, 0x10, 0x01, 0x80, 0xbb, 0x00,
-
-    0x09, TUSB_DESC_ENDPOINT,
-    kEndpointAudioIn, 0x05,
-    U16_TO_U8S_LE(kAudioInPacketSize), 0x01, 0x00, 0x00,
-
-    0x07, TUSB_DESC_CS_ENDPOINT, AUDIO10_CS_EP_SUBTYPE_GENERAL,
-    0x00, 0x00, 0x00, 0x00,
-};
-
-uint8_t const kHeadsetConfigurationDescriptor[] = {
-    TUD_CONFIG_DESCRIPTOR(1, kItfTotalHeadset, 0, kConfigLenHeadset,
-                          TUSB_DESC_CONFIG_ATT_SELF_POWERED, 500),
-    TUD_HID_INOUT_DESCRIPTOR(kItfHid, 0, HID_ITF_PROTOCOL_NONE,
-                             sizeof(kSwitchProHidReportDescriptor),
-                             kEndpointHid, 0x80 | kEndpointHid, 64, 8),
-
-    0x09, TUSB_DESC_INTERFACE,
-    kItfAudioControl, 0x00, 0x00,
-    TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, AUDIO_FUNC_PROTOCOL_CODE_UNDEF,
-    0x00,
-
-    0x0a, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_HEADER,
-    0x00, 0x01, 0x48, 0x00, 0x02, kItfAudioSpeaker, kItfAudioMicHeadset,
-
-    0x0c, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_INPUT_TERMINAL,
-    0x01, U16_TO_U8S_LE(AUDIO_TERM_TYPE_USB_STREAMING), 0x06,
-    0x02, 0x03, 0x00, 0x00, 0x00,
-
-    0x0a, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_FEATURE_UNIT,
-    0x02, 0x01, 0x01, 0x03, 0x00, 0x00, 0x00,
-
-    0x09, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_OUTPUT_TERMINAL,
-    0x03, U16_TO_U8S_LE(AUDIO_TERM_TYPE_OUT_HEADPHONES), 0x04, 0x02, 0x00,
-
-    0x0c, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_INPUT_TERMINAL,
-    0x04, 0x02, 0x04, 0x03,
-    0x02, 0x03, 0x00, 0x00, 0x00,
-
-    0x0a, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_FEATURE_UNIT,
-    0x05, 0x04, 0x01, 0x03, 0x00, 0x00, 0x00,
-
-    0x09, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_OUTPUT_TERMINAL,
-    0x06, U16_TO_U8S_LE(AUDIO_TERM_TYPE_USB_STREAMING), 0x01, 0x05, 0x00,
-
-    0x09, TUSB_DESC_INTERFACE,
-    kItfAudioSpeaker, 0x00, 0x00,
-    TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_STREAMING, AUDIO_FUNC_PROTOCOL_CODE_UNDEF,
-    0x00,
-
-    0x09, TUSB_DESC_INTERFACE,
-    kItfAudioSpeaker, 0x01, 0x01,
-    TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_STREAMING, AUDIO_FUNC_PROTOCOL_CODE_UNDEF,
-    0x00,
-
-    0x07, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AS_INTERFACE_AS_GENERAL,
-    0x01, 0x01, U16_TO_U8S_LE(AUDIO10_DATA_FORMAT_TYPE_I_PCM),
-
-    0x0b, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AS_INTERFACE_FORMAT_TYPE,
-    AUDIO10_FORMAT_TYPE_I, 0x02, 0x02, 0x10, 0x01, 0x80, 0xbb, 0x00,
-
-    0x09, TUSB_DESC_ENDPOINT,
-    kEndpointAudioOut, 0x09,
-    U16_TO_U8S_LE(kAudioOutPacketSize), 0x01, 0x00, 0x00,
-
-    0x07, TUSB_DESC_CS_ENDPOINT, AUDIO10_CS_EP_SUBTYPE_GENERAL,
-    0x00, 0x00, 0x00, 0x00,
-
-    0x09, TUSB_DESC_INTERFACE,
-    kItfAudioMicHeadset, 0x00, 0x00,
-    TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_STREAMING, AUDIO_FUNC_PROTOCOL_CODE_UNDEF,
-    0x00,
-
-    0x09, TUSB_DESC_INTERFACE,
-    kItfAudioMicHeadset, 0x01, 0x01,
-    TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_STREAMING, AUDIO_FUNC_PROTOCOL_CODE_UNDEF,
-    0x00,
-
-    0x07, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AS_INTERFACE_AS_GENERAL,
-    0x06, 0x01, U16_TO_U8S_LE(AUDIO10_DATA_FORMAT_TYPE_I_PCM),
-
-    0x0b, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AS_INTERFACE_FORMAT_TYPE,
-    AUDIO10_FORMAT_TYPE_I, 0x02, 0x02, 0x10, 0x01, 0x80, 0xbb, 0x00,
-
-    0x09, TUSB_DESC_ENDPOINT,
-    kEndpointAudioIn, 0x05,
-    U16_TO_U8S_LE(kAudioInPacketSize), 0x01, 0x00, 0x00,
-
-    0x07, TUSB_DESC_CS_ENDPOINT, AUDIO10_CS_EP_SUBTYPE_GENERAL,
-    0x00, 0x00, 0x00, 0x00,
-};
-
 static_assert(sizeof(kHidOnlyConfigurationDescriptor) == kConfigLenHidOnly);
 static_assert(sizeof(kSwitch2RegistrationConfigurationDescriptor) ==
               kConfigLenSwitch2Registration);
-static_assert(sizeof(kMicOnlyConfigurationDescriptor) == kConfigLenMicOnly);
-static_assert(sizeof(kHeadsetConfigurationDescriptor) == kConfigLenHeadset);
 
 char const *const kSwitchProStringDescriptor[] = {
     "",
@@ -303,22 +148,12 @@ UsbControllerPersona usb_descriptors_controller_persona()
     return g_controller_persona;
 }
 
-void usb_descriptors_set_audio_persona(UsbAudioPersona persona)
-{
-    g_audio_persona = persona;
-}
-
-UsbAudioPersona usb_descriptors_audio_persona()
-{
-    return g_audio_persona;
-}
-
 } // namespace switchbridge
 
 extern "C" uint8_t const *tud_descriptor_device_cb()
 {
     if (switchbridge::usb_descriptors_controller_persona() ==
-        switchbridge::UsbControllerPersona::Switch2ProRegistration) {
+        switchbridge::UsbControllerPersona::Switch2Pro) {
         return reinterpret_cast<uint8_t const *>(
             &switchbridge::kSwitch2ProDeviceDescriptor);
     }
@@ -329,27 +164,18 @@ extern "C" uint8_t const *tud_descriptor_device_cb()
 extern "C" uint8_t const *tud_descriptor_configuration_cb(uint8_t index)
 {
     (void)index;
-    using switchbridge::UsbAudioPersona;
     if (switchbridge::usb_descriptors_controller_persona() ==
-        switchbridge::UsbControllerPersona::Switch2ProRegistration) {
+        switchbridge::UsbControllerPersona::Switch2Pro) {
         return switchbridge::kSwitch2RegistrationConfigurationDescriptor;
     }
-    switch (switchbridge::usb_descriptors_audio_persona()) {
-    case UsbAudioPersona::MicOnly:
-        return switchbridge::kMicOnlyConfigurationDescriptor;
-    case UsbAudioPersona::Headset:
-        return switchbridge::kHeadsetConfigurationDescriptor;
-    case UsbAudioPersona::HidOnly:
-    default:
-        return switchbridge::kHidOnlyConfigurationDescriptor;
-    }
+    return switchbridge::kHidOnlyConfigurationDescriptor;
 }
 
 extern "C" uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
 {
     (void)instance;
     if (switchbridge::usb_descriptors_controller_persona() ==
-        switchbridge::UsbControllerPersona::Switch2ProRegistration) {
+        switchbridge::UsbControllerPersona::Switch2Pro) {
         return switchbridge::kSwitch2ProHidReportDescriptor;
     }
     return switchbridge::kSwitchProHidReportDescriptor;
@@ -366,7 +192,7 @@ extern "C" uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t lang
     } else {
         const bool switch2 =
             switchbridge::usb_descriptors_controller_persona() ==
-            switchbridge::UsbControllerPersona::Switch2ProRegistration;
+            switchbridge::UsbControllerPersona::Switch2Pro;
         char const *const *strings = switch2
             ? switchbridge::kSwitch2ProStringDescriptor
             : switchbridge::kSwitchProStringDescriptor;

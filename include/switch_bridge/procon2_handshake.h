@@ -65,5 +65,6 @@ bool procon2_is_handshake_request(const uint8_t *data, std::size_t size);
 // Reset ProCon2 handshake session state (pairing LTK, negotiated features,
 // active report id). Call when a fresh Switch 2 registration persona starts.
 void procon2_handshake_reset();
+uint8_t procon2_features();
 
 } // namespace switchbridge

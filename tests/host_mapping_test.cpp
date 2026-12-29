@@ -1,3 +1,6 @@
+#include "switch_bridge/pro2_gamepad.h"
+#include "switch_bridge/switch_haptics_input.h"
+#include "switch_bridge/renhdrum_haptics.h"
 #include "switch_bridge/dualsense_output.h"
 #include "switch_bridge/dualshock4_output.h"
 #include "switch_bridge/dualshock4_report.h"
@@ -10,11 +13,14 @@
 #include "switch_bridge/steam_controller.h"
 #include "switch_bridge/switch_identity.h"
 #include "switch_bridge/switch_pro.h"
+#include "switch_bridge/switch_pro_init.h"
 #include "switch_bridge/switch_usb.h"
 #include "switch_bridge/switch2_wake.h"
 #include "switch_bridge/xbox_controller.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -146,6 +152,44 @@ void test_persona_combo_filter()
     assert(r.request == PersonaComboRequest::Switch2Pro);
     assert((r.buttons & kNsHome) == 0);
     assert((r.buttons & kNsCapture) == 0);
+
+    struct ComboButtons {
+        uint32_t home;
+        uint32_t capture;
+    };
+    const ComboButtons controllers[] = {
+        {kPsButton, kPsTouchpadClick},
+        {kNsHome, kNsCapture},
+        {kSteamBtnSteam, kSteamBtnSteamMenu},
+        {kXboxBtnGuide, kXboxBtnBack},
+    };
+    for (const auto &buttons : controllers) {
+        filter.reset();
+        (void)filter.process(buttons.home, buttons.home, buttons.capture, 0);
+        for (uint32_t tap = 0; tap < 3; ++tap) {
+            r = filter.process(buttons.home | buttons.capture, buttons.home,
+                               buttons.capture, 8 + tap * 16);
+            assert(r.request == PersonaComboRequest::None);
+            assert((r.buttons & buttons.capture) == 0);
+            if (tap != 2) {
+                (void)filter.process(buttons.home, buttons.home,
+                                     buttons.capture, 16 + tap * 16);
+            }
+        }
+        r = filter.process(buttons.capture, buttons.home, buttons.capture, 48);
+        assert(r.request == PersonaComboRequest::ForceWake);
+        assert((r.buttons & buttons.capture) == 0);
+        r = filter.process(buttons.capture, buttons.home, buttons.capture, 56);
+        assert(r.request == PersonaComboRequest::None);
+        assert((r.buttons & buttons.capture) == 0);
+    }
+
+    filter.reset();
+    for (uint32_t tap = 0; tap < 4; ++tap) {
+        (void)filter.process(kPsButton | kPsTouchpadClick, tap * 16);
+        (void)filter.process(kPsButton, tap * 16 + 8);
+    }
+    assert(filter.process(0, 64).request == PersonaComboRequest::None);
 }
 
 void test_axis_and_motion_mapping()
@@ -222,21 +266,293 @@ void test_nrf5340_steam_motion_axis_parity()
     assert(state.accel_z == playstation_accel_to_switch(steam_accel_z));
 }
 
+void test_pro2_gameplay()
+{
+    DualSenseOutputState native;
+    native.reset();
+    native.select_waveform_haptics();
+    const auto flags = native.build_report(0);
+    assert(!(flags[3] & 3) && !(flags[41] & 4));
+    Pro2Motion motion;
+    SwitchProState state{};
+    state.has_imu = true;
+    state.buttons = kNsHome | kNsA;
+    state.battery_connection = 0x51;
+    auto initial = motion.input(state, 0, 0x27);
+    assert(initial[0] == 9 && initial[2] == 0x13 && initial[3] == 2 && initial[5] == 1);
+    assert(initial[12] == 0x38 && initial[15] == 30 && initial[19] == 12);
+    assert(initial[42] == 0 && initial[43] == 16);
+    state.gyro_z = 1024;
+    auto moved = motion.input(state, 4000, 0x27);
+    assert(moved[16] == 3 && moved[17] == 0x30);
+    assert(std::memcmp(&moved[29], &initial[29], 4) != 0);
+    auto disabled = motion.input(state, 8000, 3);
+    assert(disabled[12] == 0x30 && disabled[15] == 0);
+
+    {
+        SwitchHapticsDecoder decoder;
+        DualSenseHaptics h;
+        HapticFrame frame{};
+        const uint8_t left[4] = {0x00, 0x64, 0x40, 0x40};
+        const uint8_t right[4] = {0x00, 0x01, 0x40, 0x40};
+        std::array<HapticSample, 3> samples{};
+        unsigned sample_count = 0;
+        assert(decoder.decode_hd_rumble(left, right, samples, sample_count));
+        assert(sample_count == 1);
+        h.submit(samples[0]);
+        assert(!h.render(0, 0, frame));
+        assert(h.render(11000, 0, frame));
+        int peak = 0;
+        for (unsigned i = 13; i < 77; i += 2)
+            peak = std::max(peak, std::abs(int8_t(frame[i])));
+        assert(peak > 0);
+        for (unsigned i = 14; i < 77; i += 2) assert(frame[i] == 0);
+    }
+
+    // The Switch AM/FM adapter expands packed words into one to three
+    // 5 ms samples while preserving the side/band state between reports.
+    {
+        SwitchHapticsDecoder decoder;
+        std::array<HapticSample, 3> samples{};
+        unsigned count = 0;
+        const auto decode_word = [&](uint32_t left_word, uint32_t right_word) {
+            uint8_t left[4], right[4];
+            for (unsigned i = 0; i < 4; ++i) {
+                left[i] = uint8_t(left_word >> (8u * i));
+                right[i] = uint8_t(right_word >> (8u * i));
+            }
+            assert(decoder.decode_hd_rumble(left, right, samples, count));
+        };
+
+        // Format 1: compact pair of 5-bit amplitudes.
+        decode_word((1u << 30) | (5u << 25) | (7u << 20),
+                    (1u << 30) | (4u << 25) | (6u << 20));
+        assert(count == 1);
+        assert(samples[0].tone[0][0].amplitude > 0.f);
+
+        // Format 1: standard absolute frequency/amplitude fields.
+        const uint32_t standard = (1u << 30) | (64u << 16) | (40u << 23) |
+                                  (64u << 2) | (20u << 9);
+        decode_word(standard, standard);
+        assert(count == 1);
+        assert(samples[0].tone[0][0].hz > 0.f);
+        assert(samples[0].tone[0][1].hz > 0.f);
+
+        // Format 1 compressed AM/FM: initial field plus two paired samples.
+        const uint32_t format1 = (1u << 30) | (40u << 23) | (5u << 18) |
+                                 (0u << 13) | (7u << 8) | (2u << 3) | 2u;
+        decode_word(format1, format1);
+        assert(count == 3);
+
+        // Format 2: two pairs of 5-bit samples.
+        const uint32_t compact2 = (2u << 30) | (5u << 25) | (4u << 20) |
+                                  (8u << 15) | (6u << 10);
+        decode_word(compact2, compact2);
+        assert(count == 2);
+
+        // Format 2 compressed AM/FM: 7-bit channel, other-band command,
+        // followed by the second paired sample.
+        const uint32_t format2 = (2u << 30) | (40u << 23) | (24u << 18) |
+                                 (6u << 13) | (3u << 8) | (64u << 1);
+        decode_word(format2, format2);
+        assert(count == 2);
+        assert(samples[0].tone[0][0].hz > 0.f);
+        assert(samples[0].tone[0][0].amplitude > 0.f);
+
+        // Format 3: three paired 5-bit amplitude samples per side.
+        decode_word((3u << 30) | (5u << 25) | (8u << 15) | (11u << 5),
+                    (3u << 30) | (4u << 20));
+        assert(count == 3);
+        assert(samples[0].tone[0][0].amplitude > 0.f);
+        assert(samples[1].tone[0][0].amplitude < samples[0].tone[0][0].amplitude);
+        assert(samples[2].tone[0][0].amplitude < samples[1].tone[0][0].amplitude);
+
+        // Format 0 contains no sample; the decoder keeps its current state.
+        const uint8_t empty[4]{};
+        assert(!decoder.decode_hd_rumble(empty, empty, samples, count));
+        assert(count == 0);
+    }
+
+    for (unsigned side : {0u, 1u}) {
+        for (unsigned band : {0u, 1u}) {
+            SwitchHapticsDecoder decoder;
+            DualSenseHaptics h;
+            HapticFrame frame{};
+            uint8_t data[33] = {2};
+            data[1+16*side] = 0x70;
+            const unsigned high_amplitude = band ? 512u : 0u;
+            const unsigned low_amplitude = band ? 0u : 512u;
+            const uint64_t op = 481u | (uint64_t(high_amplitude) << 10u) |
+                (uint64_t(385u) << 20u) | (uint64_t(low_amplitude) << 30u);
+            for (unsigned t = 0; t < 3; ++t)
+                for (unsigned b = 0; b < 5; ++b)
+                    data[2+16*side+5*t+b] = uint8_t(op >> (8*b));
+            std::array<HapticSample, 3> samples{};
+            unsigned sample_count = 0;
+            assert(!decoder.decode_hd_rumble2(data, 32, samples, sample_count));
+            assert(decoder.decode_hd_rumble2(data, sizeof(data), samples, sample_count));
+            assert(sample_count == 3);
+            assert(std::abs(samples[0].tone[side][0].hz - 160.f) < 0.1f);
+            assert(std::abs(samples[0].tone[side][1].hz - 320.f) < 0.1f);
+            assert(std::abs(samples[0].tone[side][0].amplitude -
+                            (band ? 0.f : 512.f / 1023.f)) < 0.001f);
+            assert(std::abs(samples[0].tone[side][1].amplitude -
+                            (band ? 512.f / 1023.f : 0.f)) < 0.001f);
+            h.submit_sequence(samples.data(), sample_count);
+            assert(!h.render(0, 3, frame));
+            assert(h.render(11000, 3, frame));
+            assert(frame[0] == 0x32 && frame[1] == 0x30 && frame[9] == 0xff);
+            int peak = 0, crossings = 0;
+            for (int i = 0; i < 32; ++i) {
+                assert(frame[13+2*i+1-side] == 0);
+                const int sample = int8_t(frame[13+2*i+side]);
+                if (i && sample > 0 && int8_t(frame[11+2*i+side]) <= 0) ++crossings;
+                if (sample > peak) peak = sample;
+            }
+            assert(peak >= 1 && peak <= 102);
+            assert(crossings >= (band ? 2 : 1) &&
+                   crossings <= (band ? 4 : 3));
+            const auto crc = dualsense_output_crc32(frame.data(), 138);
+            for (unsigned b = 0; b < 4; ++b) assert(frame[138+b] == uint8_t(crc >> (8*b)));
+            assert(!h.render(21000, 4, frame));
+            assert(h.render(21667, 4, frame));
+            assert(h.render(32334, 5, frame));
+            int tail_peak = 0;
+            for (unsigned i = 13; i < 77; ++i) {
+                const int sample = std::abs(int8_t(frame[i]));
+                tail_peak = std::max(tail_peak, sample);
+            }
+            assert(tail_peak <= 102);
+            assert(h.render(43000, 6, frame));
+            h.preset(2);
+            assert(h.render(53667, 7, frame));
+            h.stop();
+            assert(h.render(64334, 8, frame));
+            for (unsigned i = 13; i < 77; ++i) assert(!frame[i]);
+            data[1+16*side] = 0xb0;
+            assert(!decoder.decode_hd_rumble2(data, sizeof(data), samples, sample_count));
+        }
+    }
+
+    // The three report samples are a time sequence. Submitting them in one
+    // burst would make Mode 2 hold only the strongest sample for both slots.
+    {
+        HapticSample sequence[3]{};
+        sequence[0].tone[0][0] = {160.f, 0.05f};
+        sequence[1].tone[0][0] = {160.f, 0.90f};
+        sequence[2].tone[0][0] = {160.f, 0.05f};
+        DualSenseHaptics ordered;
+        DualSenseHaptics strongest_only;
+        ordered.set_mode(DualSenseHapticsMode::Switch2Mode2);
+        strongest_only.set_mode(DualSenseHapticsMode::Switch2Mode2);
+        ordered.submit_sequence(sequence, 3);
+        strongest_only.submit(sequence[1]);
+        HapticFrame ordered_frame{}, strongest_frame{};
+        assert(!ordered.render(0, 0, ordered_frame));
+        assert(!strongest_only.render(0, 0, strongest_frame));
+        assert(ordered.render(11000, 1, ordered_frame));
+        assert(strongest_only.render(11000, 1, strongest_frame));
+        unsigned ordered_energy = 0;
+        unsigned strongest_energy = 0;
+        for (unsigned i = 13; i < 77; i += 2) {
+            ordered_energy += unsigned(std::abs(int8_t(ordered_frame[i])));
+            strongest_energy += unsigned(std::abs(int8_t(strongest_frame[i])));
+        }
+        assert(ordered_energy < strongest_energy);
+    }
+}
+
+void test_pro2_continuous_stream()
+{
+    for (unsigned slices : {1u, 2u, 3u}) {
+        SwitchHapticsDecoder decoder;
+        DualSenseHaptics h;
+        HapticFrame frame{};
+        uint8_t data[33] = {2};
+        data[1] = uint8_t(0x40 | slices << 4);
+        for (unsigned i = 0; i < slices; ++i) {
+            data[2 + 5*i] = 129; // frequency code 385 = 160 Hz
+            data[3 + 5*i] = 1;
+            data[4 + 5*i] = 8;
+        }
+        int frames = 0, crossings = 0, last = 0;
+        for (uint32_t us = 0; us < 10000000; us += 100) {
+            if (us % (5000*slices) == 0) {
+                std::array<HapticSample, 3> samples{};
+                unsigned sample_count = 0;
+                assert(decoder.decode_hd_rumble2(data, sizeof(data), samples, sample_count));
+                assert(sample_count == slices);
+                h.submit_sequence(samples.data(), sample_count);
+            }
+            if (!h.render(us, uint8_t(frames), frame)) continue;
+            ++frames;
+            int nonzero = 0;
+            for (unsigned j = 13; j < 77; j += 2) {
+                const int sample = int8_t(frame[j]);
+                nonzero += sample != 0;
+                crossings += last <= 0 && sample > 0;
+                last = sample;
+                assert(frame[j+1] == 0);
+            }
+            assert(nonzero >= 29);
+        }
+        assert(frames == 937 && std::abs(crossings - 1600) <= 1);
+    }
+}
+
 void test_haptics()
 {
-    SwitchRumbleTranslator translator;
-    const SwitchRumblePacket silent{0x00, 0x01, 0x40, 0x40};
-    const SwitchRumblePacket impact{0x34, 0xf0, 0x62, 0xe0};
-
-    HapticCommand cmd = translator.translate(silent, silent);
-    assert(!cmd.active);
-
-    cmd = translator.translate(impact, silent);
-    assert(cmd.active);
-    assert(cmd.left_pulse > 0);
-
-    cmd = translator.translate(silent, silent);
-    assert(!cmd.active);
+    SwitchRumbleTranslator decoder;
+    const SwitchRumblePacket silent{0, 1, 64, 64};
+    // Frequency fields can vary while both amplitudes remain zero.
+    assert(switch_rumble_packet_is_silent({0x80, 0x00, 0x20, 0x40}));
+    assert(!switch_rumble_packet_is_silent({0x80, 0x00, 0xa0, 0x40}));
+    assert(!switch_rumble_packet_is_silent({0x80, 0x02, 0x20, 0x40}));
+    const SwitchRumblePacket quiet{0x80, 0x00, 0x20, 0x40};
+    SwitchRumbleTranslator quiet_decoder;
+    const SwitchRumblePacket loud{0x00, 0x01, 0x00, 0x7f};
+    auto quiet_command = quiet_decoder.translate(silent, loud);
+    assert(quiet_command.active);
+    DualSenseOutputState quiet_output;
+    quiet_output.apply_haptics(quiet_command);
+    assert(quiet_output.motors_active());
+    for (unsigned i = 0; i < 16; ++i) {
+        quiet_command = quiet_decoder.translate(quiet, silent);
+        assert(!quiet_command.active);
+        quiet_output.apply_haptics(quiet_command);
+        assert(!quiet_output.motors_active());
+    }
+    auto packet = [](uint32_t word) -> SwitchRumblePacket {
+        return {uint8_t(word), uint8_t(word >> 8), uint8_t(word >> 16), uint8_t(word >> 24)};
+    };
+    DualSenseOutputState output;
+    for (unsigned level = 0; level < 128; ++level) {
+        auto a = decoder.translate({0, uint8_t(2*level+1), 64, 64}, silent);
+        auto b = decoder.translate({252, uint8_t(2*level), 127, 64}, silent);
+        assert(a.left_motor == 0 && b.left_motor == 0);
+        assert(a.right_motor == b.right_motor && a.active == b.active);
+        if (level <= 7) assert(!a.active);
+        if (level == 127) assert(a.right_motor == 255);
+    }
+    auto bass = decoder.translate(silent, packet(0x40000100u | (127u << 23)));
+    assert(bass.left_motor == 255 && bass.right_motor == 0);
+    output.apply_haptics(bass);
+    assert(output.build_report(0)[6] == 255);
+    // Frequency-only commands retain amplitude, reset commands clear it.
+    auto hold = decoder.translate({}, packet(0x40000000u | (12u << 25)));
+    assert(hold.left_motor == 255);
+    assert(!decoder.translate({}, packet(0x40000000u)).active);
+    auto burst = decoder.translate(packet(0xc0000000u | (1u << 20)), {});
+    assert(burst.right_motor == 255);
+    assert(!decoder.translate(packet(0x40000000u | (12u << 20)), {}).active);
+    auto mixed = decoder.translate(packet(0x80000001u | (127u << 23)), {});
+    assert(mixed.right_motor == 255);
+    auto triple = decoder.translate(packet(0x40000002u | (127u << 23)), {});
+    assert(triple.left_motor == 255);
+    decoder.reset();
+    auto stop = decoder.translate(silent, silent);
+    output.apply_haptics(stop);
+    assert(!output.motors_active());
 }
 
 void write_i16_le(uint8_t *p, int16_t value)
@@ -1144,6 +1460,23 @@ void test_dualsense_report_parser()
     write_i16_le(payload + 21, 8192);
     write_i16_le(payload + 23, -4096);
     write_i16_le(payload + 25, 2048);
+    SwitchUsbEmulator usb;
+    struct Case { uint8_t status, expected; };
+    constexpr Case cases[] = {
+        {0x00, 0x00}, {0x02, 0x20}, {0x04, 0x40}, {0x09, 0x60},
+        {0x0a, 0x80}, {0x14, 0x51}, {0x20, 0x81}, {0x01, 0x20},
+    };
+    for (const auto &sample : cases) {
+        payload[52] = sample.status;
+        PlayStationInput input{};
+        assert(parse_dualsense_bt_report(report, sizeof(report), input));
+        usb.set_state(map_playstation_to_switch(input));
+        assert(usb.build_input_report()[2] == sample.expected);
+        SwitchReport reply{};
+        assert(usb.build_subcommand_reply(kSwitchSubcmdRequestDeviceInfo,
+                                          nullptr, 0, reply));
+        assert(reply[2] == sample.expected);
+    }
     payload[53] = 0x01 | 0x02 | 0x04;
     payload[54] = 0x01;
 
@@ -1193,19 +1526,14 @@ void test_dualsense_output_report()
     assert(state_block[8] == 0x00);
     assert((state_block[9] & 0x10) == 0);
 
-    state.set_mic_muted(true);
-    assert(state.mic_muted());
+    assert(state.set_lightbar_color(0, 255, 0));
     state.copy_state_block(state_block.data(), state_block.size());
-    assert((state_block[1] & 0x03) == 0x03);
-    assert(state_block[8] == 0x01);
-    assert((state_block[9] & 0x0f) == 0x0f);
-    assert((state_block[9] & 0x10) != 0);
-
-    state.set_mic_muted(false);
-    assert(!state.mic_muted());
-    state.copy_state_block(state_block.data(), state_block.size());
-    assert(state_block[8] == 0x00);
-    assert((state_block[9] & 0x10) == 0);
+    assert((state_block[1] & 0x04) != 0);
+    assert((state_block[38] & 0x02) == 0);
+    assert(state_block[44] == 0);
+    assert(state_block[45] == 255);
+    assert(state_block[46] == 0);
+    assert(!state.set_lightbar_color(0, 255, 0));
 
     HapticCommand command{};
     command.left_pulse = 160;
@@ -1242,6 +1570,7 @@ void test_dualshock4_bt_input_parser()
     report[0] = 0xa1;
     report[1] = 0x11;
     uint8_t *wire = report.data() + 1u;
+    wire[32] = 0x13;
     wire[3] = 11;
     wire[4] = 22;
     wire[5] = 33;
@@ -1280,14 +1609,16 @@ void test_dualshock4_bt_input_parser()
     assert((parsed.buttons & kPsButton) != 0);
     assert((parsed.buttons & kPsTouchpadClick) != 0);
     assert(parsed.has_imu);
+    assert(map_playstation_to_switch(parsed).battery_connection == 0x51);
     assert(parsed.gyro_x == 100);
-    assert(parsed.gyro_y == -200);
-    assert(parsed.gyro_z == 300);
+    assert(parsed.gyro_z == -200);
+    assert(parsed.gyro_y == 300);
     assert(parsed.accel_x == 4000);
     assert(parsed.accel_y == -5000);
     assert(parsed.accel_z == 6000);
 
     const SwitchProState state = map_playstation_to_switch(parsed);
+    assert(state.gyro_x == -300 && state.gyro_y == -100 && state.gyro_z == -200);
     assert((state.buttons & kNsB) != 0);
     assert((state.buttons & kNsY) != 0);
     assert((state.buttons & kNsMinus) != 0);
@@ -1332,6 +1663,7 @@ void test_dualshock4_bt_input_parser()
     usb_shaped[7] = 0x02;
     usb_shaped[8] = 31;
     usb_shaped[9] = 32;
+    usb_shaped[30] = 0x1b;
     write_i16_le(usb_shaped.data() + 13, -700);
     write_i16_le(usb_shaped.data() + 15, 800);
     write_i16_le(usb_shaped.data() + 17, -900);
@@ -1342,6 +1674,7 @@ void test_dualshock4_bt_input_parser()
     PlayStationInput usb_full{};
     assert(parse_dualshock4_bt_report(usb_shaped.data(), usb_shaped.size(),
                                       usb_full));
+    assert(usb_full.battery.percent == 100 && !usb_full.battery.charging);
     assert(usb_full.left_x == 21);
     assert(usb_full.right_y == 24);
     assert(usb_full.dpad == PlayStationDpad::Left);
@@ -1353,8 +1686,10 @@ void test_dualshock4_bt_input_parser()
     assert(usb_full.r2 == 32);
     assert(usb_full.has_imu);
     assert(usb_full.gyro_x == -700);
-    assert(usb_full.gyro_y == 800);
-    assert(usb_full.gyro_z == -900);
+    assert(usb_full.gyro_z == 800);
+    assert(usb_full.gyro_y == -900);
+    const auto mapped = map_playstation_to_switch(usb_full);
+    assert(mapped.gyro_x == 900 && mapped.gyro_y == 700 && mapped.gyro_z == 800);
     assert(usb_full.accel_x == 1000);
     assert(usb_full.accel_y == -1100);
     assert(usb_full.accel_z == 1200);
@@ -1502,6 +1837,8 @@ void test_switch_usb_reports()
         0x00, 0x01, 0x40, 0x40,
         kSwitchSubcmdSetPlayerLights, 0x0f,
     };
+    uint8_t enable[12] = {1,0,0,1,64,64,0,1,64,64,0x48,1};
+    usb.handle_output_report(enable, sizeof(enable));
     const SwitchUsbOutputResult result = usb.handle_output_report(output, sizeof(output));
     assert(result.has_reply);
     assert(result.feedback.has_rumble);
@@ -1509,6 +1846,14 @@ void test_switch_usb_reports()
     assert(result.feedback.player_led_changed);
     assert(result.feedback.player_led_mask == 0x0f);
     assert(usb.player_led_mask() == 0x0f);
+    enable[11] = 0;
+    auto disabled = usb.handle_output_report(enable, sizeof(enable));
+    assert(disabled.feedback.has_rumble && !disabled.feedback.haptics.active);
+    assert(!usb.handle_output_report(output, sizeof(output)).feedback.has_rumble);
+    enable[11] = 1;
+    assert(!usb.handle_output_report(enable, sizeof(enable)).feedback.has_rumble);
+    enable[0] = 0x10;
+    assert(usb.handle_output_report(enable, 10).feedback.has_rumble);
 
     const uint8_t pairing_output[] = {
         kSwitchOutputSubcommand, 0x08,
@@ -1574,6 +1919,64 @@ void test_switch2_wake_adv_builder()
     assert(!switch2_wake_addr_valid(all_zero));
     assert(!switch2_wake_addr_valid(all_ff));
     assert(!switch2_wake_addr_valid(nullptr));
+}
+
+void test_switch2_wake_usb_state()
+{
+    Switch2WakeUsbState usb;
+    usb.mounted();
+    usb.update(true, false, 100);
+    assert(usb.active());
+    assert(!usb.sleep_candidate(1100, false, 1000));
+
+    usb.update(true, true, 200);
+    assert(!usb.active());
+    assert(!usb.sleep_candidate(1199, false, 1000));
+    assert(!usb.sleep_candidate(1200, true, 1000));
+    assert(usb.sleep_candidate(1200, false, 1000));
+
+    usb.update(true, false, 1201);
+    assert(usb.active());
+    assert(!usb.sleep_candidate(2201, false, 1000));
+
+    usb.update(false, false, 0xfffffff0u);
+    assert(!usb.sleep_candidate(0x000003d7u, false, 1000));
+    assert(usb.sleep_candidate(0x000003d8u, false, 1000));
+    usb.update(true, true, 0x00000400u);
+    assert(usb.sleep_candidate(0x00000400u, false, 1000));
+    usb.update(true, false, 0x00000401u);
+    assert(usb.active());
+
+    usb.disconnected(2000);
+    assert(!usb.active());
+    usb.update(true, false, 2250);
+    assert(!usb.active());
+    assert(!usb.sleep_candidate(2999, false, 1000));
+    assert(!usb.sleep_candidate(3000, true, 1000));
+    assert(usb.sleep_candidate(3000, false, 1000));
+    usb.mounted();
+    usb.update(true, false, 3001);
+    assert(usb.active());
+    assert(!usb.sleep_candidate(4001, false, 1000));
+}
+
+void test_switch2_wake_usb_guard()
+{
+    Switch2WakeUsbGuard guard;
+    guard.start(false);
+    assert(!guard.should_cancel(false));
+    assert(guard.should_cancel(true));
+
+    guard.start(true);
+    assert(!guard.should_cancel(true));
+    assert(!guard.should_cancel(true));
+    assert(!guard.should_cancel(false));
+    assert(guard.should_cancel(true));
+
+    guard.start(true);
+    assert(!guard.should_cancel(true));
+    guard.reset();
+    assert(guard.should_cancel(true));
 }
 
 void test_switch_identity_runtime()
@@ -1771,9 +2174,39 @@ void test_switch_pro_bt_input_parser()
     assert(parsed.gyro_y == state.gyro_y);
     assert(parsed.gyro_z == state.gyro_z);
 
+    const uint8_t simple[] = {0xa1, 0x3f, 0x82, 0x30, 7, 0, 128, 0, 0, 255, 255, 0, 128};
+    assert(!parse_switch_pro_bt_report(simple, sizeof(simple) - 1, parsed));
+    assert(parse_switch_pro_bt_report(simple, sizeof(simple), parsed));
+    assert(parsed.buttons == (kNsA | kNsZR | kNsHome | kNsCapture | kNsLeft | kNsUp));
+    assert(parsed.left_x == 2048 && parsed.left_y == 4095);
+    assert(parsed.right_x == 4095 && parsed.right_y == 2048 && !parsed.has_imu);
+
+    SwitchProInit init;
+    uint8_t id, arg;
+    assert(init.next(0, id, arg) && id == 3 && arg == 0x30);
+    init.sent(0);
+    assert(!init.next(149, id, arg));
+    assert(init.next(150, id, arg) && id == 3);
+    init.sent(150);
+    init.receive(bt.data(), bt.size());
+    uint8_t reply[15] = {0x21};
+    reply[13] = 0x80;
+    for (uint8_t expected : {0x30, 0x40, 0x48}) {
+        assert(init.next(151, id, arg) && id == expected && arg == 1);
+        init.sent(151);
+        init.receive(reply, sizeof(reply));
+        assert(!init.next(152, id, arg));
+        reply[14] = id;
+        init.receive(reply, sizeof(reply));
+    }
+    assert(!init.next(3000, id, arg));
+
     SwitchProInputReport subcmd = body;
     subcmd[0] = kSwitchProSubcommandReplyReportId;
+    subcmd[2] = 0x4e;
     assert(parse_switch_pro_input_report(subcmd.data(), subcmd.size(), parsed));
+    assert(!parsed.has_imu);
+    assert(parsed.battery_connection == 0x4e);
     assert(parsed.buttons == state.buttons);
 
     SwitchReport patched = body;
@@ -1808,6 +2241,18 @@ void test_procon2_extended_handshake()
     assert(feat.data[13] == 0x07u); // sticks
     assert(feat.data[14] == 0x00u); // no IMU
     assert(feat.data[17] == 0x00u); // no rumble
+
+    uint8_t select[] = {0x0c,0x91,0,1,0,1,0,0,0x27};
+    auto capabilities = procon2_build_reply(select, sizeof(select), ctrl_addr_wire);
+    assert(capabilities.data[14] == 1 && capabilities.data[17] == 3);
+    select[3] = 2;
+    procon2_build_reply(select, sizeof(select), ctrl_addr_wire);
+    assert(procon2_features() == 0x27);
+    select[3] = 5;
+    select[8] = 0x20;
+    procon2_build_reply(select, sizeof(select), ctrl_addr_wire);
+    assert(procon2_features() == 7);
+    procon2_handshake_reset();
 
     // 0x02/0x01 SPI read of device-info block 0x13000 -> 0x50-byte reply.
     const uint8_t spi_req[] = {0x02, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
@@ -1863,6 +2308,8 @@ int main()
     test_persona_combo_filter();
     test_axis_and_motion_mapping();
     test_nrf5340_steam_motion_axis_parity();
+    test_pro2_gameplay();
+    test_pro2_continuous_stream();
     test_haptics();
     test_procon2_manufacturer_data_parser();
     test_procon2_report05_parser();
@@ -1883,6 +2330,8 @@ int main()
     test_dualshock4_bt_output_report();
     test_switch_usb_reports();
     test_switch2_wake_adv_builder();
+    test_switch2_wake_usb_state();
+    test_switch2_wake_usb_guard();
     test_switch2_pro_button_bytes();
     test_switch_pro_bt_input_parser();
     test_procon2_extended_handshake();

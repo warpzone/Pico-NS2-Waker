@@ -22,9 +22,8 @@ public:
     void reset();
 
 private:
-    SwitchRumblePacket previous_left_{};
-    SwitchRumblePacket previous_right_{};
-    bool has_previous_ = false;
+    // Log amplitude in 1/32 octave units, indexed by grip then low/high.
+    int levels_[2][2] = {{-256, -256}, {-256, -256}};
 };
 
 bool switch_rumble_packet_is_silent(const SwitchRumblePacket &packet);

@@ -1,11 +1,8 @@
 #include "switch_bridge/classic_hid_bt.h"
 
-#include "switch_bridge/bt_debug_log.h"
-#include "switch_bridge/dualshock4_output.h"
-#include "switch_bridge/dualshock4_report.h"
 #include "switch_bridge/dualsense_report.h"
-#include "switch_bridge/procon2_ble.h"
-#include "switch_bridge/ble_controller_hub.h"
+#include "ble/sm.h"
+#include "switch_bridge/dualshock4_report.h"
 #include "switch_bridge/switch_identity.h"
 #include "switch_bridge/switch_usb.h"
 #include "switch_bridge/xbox_controller.h"
@@ -65,22 +62,6 @@ struct SendElement {
     uint16_t len;
 };
 
-struct ClassicHidDebugCounters {
-    uint32_t enqueue_ok;
-    uint32_t enqueue_fail;
-    uint32_t enqueue_not_ready;
-    uint32_t enqueue_invalid;
-    uint32_t report_31;
-    uint32_t report_32;
-    uint32_t report_36;
-    uint32_t report_other;
-    uint32_t l2cap_send_ok;
-    uint32_t l2cap_send_fail;
-    uint32_t can_send_events;
-    uint8_t fifo_high_water;
-    uint8_t last_l2cap_status;
-};
-
 btstack_packet_callback_registration_t g_hci_callback{};
 btstack_packet_callback_registration_t g_l2cap_callback{};
 bd_addr_t g_current_addr{};
@@ -103,12 +84,7 @@ BtControllerKind g_ble_controller_kind = BtControllerKind::Unknown;
 BtControllerKind g_ble_controller_kind_hint = BtControllerKind::Unknown;
 bool g_dualsense_init_sent = false;
 bool g_dualsense_features_requested = false;
-bool g_dualshock4_init_sent = false;
-bool g_dualshock4_features_requested = false;
-bool g_switch_pro_init_sent = false;
 bool g_unknown_interrupt_report_logged = false;
-bool g_logged_first_control_data = false;
-bool g_logged_first_interrupt_data = false;
 SdpProbe g_sdp_probe = SdpProbe::None;
 BtControllerKind g_sdp_kind_hint = BtControllerKind::Unknown;
 uint8_t g_sdp_attribute[kSdpAttributeBufferSize]{};
@@ -117,7 +93,6 @@ uint16_t g_sdp_attribute_len = 0;
 uint8_t g_sdp_previous_attribute_byte = 0;
 uint16_t g_sdp_vendor_id = 0;
 uint16_t g_sdp_product_id = 0;
-ClassicHidDebugCounters g_debug_counters{};
 
 void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type,
                                              uint16_t channel,
@@ -138,40 +113,10 @@ uint32_t now_ms()
     return to_ms_since_boot(get_absolute_time());
 }
 
-void count_report_bucket(uint8_t report_id)
-{
-    switch (report_id) {
-    case 0x31u:
-        ++g_debug_counters.report_31;
-        break;
-    case 0x32u:
-        ++g_debug_counters.report_32;
-        break;
-    case 0x36u:
-        ++g_debug_counters.report_36;
-        break;
-    default:
-        ++g_debug_counters.report_other;
-        break;
-    }
-}
-
-void put_u32_le(uint8_t *out, std::size_t len, std::size_t offset,
-                uint32_t value)
-{
-    if (out == nullptr || offset + 4u > len) {
-        return;
-    }
-    out[offset] = static_cast<uint8_t>(value);
-    out[offset + 1u] = static_cast<uint8_t>(value >> 8u);
-    out[offset + 2u] = static_cast<uint8_t>(value >> 16u);
-    out[offset + 3u] = static_cast<uint8_t>(value >> 24u);
-}
-
 bool is_controller_candidate(uint32_t class_of_device, BtControllerKind hint)
 {
     if (hint != BtControllerKind::Unknown) {
-        return true;
+        return hint == BtControllerKind::DualSense;
     }
     // Genuine controllers usually report major class Peripheral (0x05), but
     // third-party Switch Pro clones are not consistent. Accept unknown CODs
@@ -195,11 +140,6 @@ const char *controller_kind_name(BtControllerKind kind)
     default:
         return "unknown";
     }
-}
-
-uint8_t controller_kind_code(BtControllerKind kind)
-{
-    return static_cast<uint8_t>(kind);
 }
 
 uint16_t sdp_uint16_value(const uint8_t *data, uint16_t len)
@@ -296,17 +236,8 @@ BtControllerKind kind_from_hid_report(const uint8_t *packet, std::size_t size)
             return BtControllerKind::DualShock4;
         }
         break;
-    case 0x01u:
-        if (report_size >= kXboxInputReportMinSize) {
-            return BtControllerKind::Xbox;
-        }
-        // Some DS4-compatible pads start with the 10-byte minimal report or a
-        // USB-shaped 0x01 report before full 0x11 reports are enabled.
-        if (report_size >= kDualShock4BtMinimalReportSize &&
-            report_size <= 64u) {
-            return BtControllerKind::DualShock4;
-        }
-        break;
+    // A short 0x01 report can precede DualSense enhanced mode.
+    // Only the full report identifies a DualSense reliably.
     default:
         break;
     }
@@ -327,12 +258,7 @@ void reset_connection_state()
     g_ble_controller_kind_hint = BtControllerKind::Unknown;
     g_dualsense_init_sent = false;
     g_dualsense_features_requested = false;
-    g_dualshock4_init_sent = false;
-    g_dualshock4_features_requested = false;
-    g_switch_pro_init_sent = false;
     g_unknown_interrupt_report_logged = false;
-    g_logged_first_control_data = false;
-    g_logged_first_interrupt_data = false;
     g_sdp_probe = SdpProbe::None;
     g_sdp_kind_hint = BtControllerKind::Unknown;
     g_sdp_attribute_id = 0;
@@ -412,18 +338,6 @@ void request_initial_features()
     request_feature(0x05);
 }
 
-void request_dualshock4_features()
-{
-    if (g_hid_control_cid == 0) {
-        return;
-    }
-    if (g_dualshock4_features_requested) {
-        return;
-    }
-    g_dualshock4_features_requested = true;
-    request_feature(0x05);
-}
-
 void send_initial_output()
 {
     if (g_hid_interrupt_cid == 0) {
@@ -439,74 +353,20 @@ void send_initial_output()
     classic_hid_send_dualsense_output_report(report);
 }
 
-void send_dualshock4_initial_output()
-{
-    if (g_hid_interrupt_cid == 0) {
-        return;
-    }
-    if (g_dualshock4_init_sent) {
-        return;
-    }
-    g_dualshock4_init_sent = true;
-    DualShock4OutputState state{};
-    state.reset();
-    const DualShock4BtOutputReport report = state.build_report();
-    (void)classic_hid_send_raw_output_report(report.data(), report.size());
-}
-
-void send_switch_pro_subcommand(uint8_t subcommand, uint8_t arg)
-{
-    uint8_t report[12] = {
-        kSwitchOutputSubcommand,
-        g_output_sequence++,
-        0x00, 0x01, 0x40, 0x40,
-        0x00, 0x01, 0x40, 0x40,
-        subcommand,
-        arg,
-    };
-    (void)classic_hid_send_raw_output_report(report, sizeof(report));
-}
-
-void send_switch_pro_usb_command(uint8_t command)
-{
-    const uint8_t report[2] = {
-        kSwitchOutputUsb,
-        command,
-    };
-    (void)classic_hid_send_raw_output_report(report, sizeof(report));
-}
-
-void send_switch_pro_init()
-{
-    if (g_switch_pro_init_sent || g_hid_interrupt_cid == 0) {
-        return;
-    }
-    g_switch_pro_init_sent = true;
-    send_switch_pro_usb_command(kSwitchUsbCmdNoTimeout);
-    send_switch_pro_subcommand(kSwitchSubcmdEnableVibration, 0x01u);
-    send_switch_pro_subcommand(kSwitchSubcmdEnableImu, 0x01u);
-    send_switch_pro_subcommand(kSwitchSubcmdSetReportMode,
-                               kSwitchProFullInputReportId);
-}
-
 void set_controller_kind(BtControllerKind kind)
 {
     if (kind == BtControllerKind::Unknown || g_ble_controller_kind == kind) {
         return;
     }
-
+    if (kind != BtControllerKind::DualSense) {
+        (void)classic_hid_disconnect();
+        return;
+    }
     g_ble_controller_kind = kind;
     std::printf("[BT] Controller kind: %s\n", controller_kind_name(kind));
-    bt_debug_log_event(BtDebugEvent::ControllerKind,
-                       controller_kind_code(kind));
     if (kind == BtControllerKind::DualSense) {
         request_initial_features();
         send_initial_output();
-    } else if (kind == BtControllerKind::DualShock4) {
-        request_dualshock4_features();
-        send_dualshock4_initial_output();
-    } else if (kind == BtControllerKind::SwitchPro) {
-        send_switch_pro_init();
     }
 }
 
@@ -516,9 +376,9 @@ void continue_hid_open_after_probe()
         g_ble_controller_kind_hint = g_sdp_kind_hint;
     }
 
-    if (g_ble_controller_kind_hint == BtControllerKind::SwitchPro ||
-        g_ble_controller_kind_hint == BtControllerKind::Xbox) {
-        open_next_outgoing_hid_channel();
+    if (g_ble_controller_kind_hint != BtControllerKind::Unknown &&
+        g_ble_controller_kind_hint != BtControllerKind::DualSense) {
+        (void)classic_hid_disconnect();
         return;
     }
     if (g_local_acl_initiated) {
@@ -576,11 +436,6 @@ void classify_sdp_pnp_ids(uint16_t attribute_id)
     }
 
     if (g_sdp_kind_hint != BtControllerKind::Unknown) {
-        bt_debug_log_event(BtDebugEvent::SdpComplete,
-                           controller_kind_code(g_sdp_kind_hint),
-                           attribute_id,
-                           (static_cast<uint32_t>(g_sdp_vendor_id) << 16u) |
-                               g_sdp_product_id);
     }
 }
 
@@ -631,9 +486,6 @@ void process_sdp_attribute_byte(uint8_t *packet)
         (data == kSwitchProFullInputReportId ||
          data == kSwitchProSubcommandReplyReportId || data == 0x3fu)) {
         g_sdp_kind_hint = BtControllerKind::SwitchPro;
-        bt_debug_log_event(BtDebugEvent::SdpComplete,
-                           controller_kind_code(g_sdp_kind_hint),
-                           BLUETOOTH_ATTRIBUTE_HID_DESCRIPTOR_LIST, data);
     }
     g_sdp_previous_attribute_byte = data;
 
@@ -665,10 +517,6 @@ void sdp_packet_handler(uint8_t packet_type, uint16_t channel,
         break;
 
     case SDP_EVENT_QUERY_COMPLETE: {
-        bt_debug_log_event(BtDebugEvent::SdpComplete,
-                           controller_kind_code(g_sdp_kind_hint),
-                           g_sdp_probe == SdpProbe::Pnp ? 1u : 2u,
-                           sdp_event_query_complete_get_status(packet));
         const SdpProbe completed_probe = g_sdp_probe;
         g_sdp_probe = SdpProbe::None;
         g_sdp_attribute_id = 0;
@@ -811,7 +659,6 @@ void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type,
             switch_identity_set_bd_addr(identity);
             std::printf("[BT] Local controller addr %s\n",
                         bd_addr_to_str(local_addr));
-            bt_debug_log_event(BtDebugEvent::StackReady);
             blacklist_load();
             std::printf("[BT] Stack ready, start inquiry\n");
             maybe_start_inquiry();
@@ -844,9 +691,6 @@ void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type,
             std::printf("[BT] Gamepad found: %s cod=0x%06x hint=%s\n",
                         bd_addr_to_str(addr), static_cast<unsigned>(cod),
                         controller_kind_name(hint));
-            bt_debug_log_event(BtDebugEvent::InquiryResult,
-                               controller_kind_code(hint), 0,
-                               static_cast<uint32_t>(cod));
             bd_addr_copy(g_current_addr, addr);
             g_ble_controller_kind_hint = hint;
             g_device_found = true;
@@ -864,8 +708,6 @@ void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type,
         if (g_device_found) {
             std::printf("[BT] Connecting to %s\n", bd_addr_to_str(g_current_addr));
             g_local_acl_initiated = true;
-            bt_debug_log_event(BtDebugEvent::CreateConnection,
-                               controller_kind_code(g_ble_controller_kind_hint));
             hci_send_cmd(&hci_create_connection, g_current_addr,
                          hci_usable_acl_packet_types(), 0, 0, 0, 1);
         } else if (event_type == HCI_EVENT_INQUIRY_COMPLETE) {
@@ -892,8 +734,6 @@ void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type,
             std::printf("[BT] Accepting incoming unknown COD from %s cod=0x%06x\n",
                         bd_addr_to_str(addr), static_cast<unsigned>(cod));
         }
-        bt_debug_log_event(BtDebugEvent::ConnectionRequest, 0, 0,
-                           static_cast<uint32_t>(cod));
         bd_addr_copy(g_current_addr, addr);
         g_ble_controller_kind_hint = BtControllerKind::Unknown;
         g_local_acl_initiated = false;
@@ -904,19 +744,10 @@ void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type,
 
     case HCI_EVENT_CONNECTION_COMPLETE: {
         const uint8_t status = hci_event_connection_complete_get_status(packet);
-        bt_debug_log_event(BtDebugEvent::ConnectionComplete,
-                           controller_kind_code(g_ble_controller_kind_hint),
-                           status,
-                           status == ERROR_CODE_SUCCESS
-                               ? hci_event_connection_complete_get_connection_handle(packet)
-                               : 0);
         if (status == ERROR_CODE_SUCCESS) {
             g_ble_controller_kind = BtControllerKind::Unknown;
             g_dualsense_init_sent = false;
             g_dualsense_features_requested = false;
-            g_dualshock4_init_sent = false;
-            g_dualshock4_features_requested = false;
-            g_switch_pro_init_sent = false;
             g_acl_handle =
                 hci_event_connection_complete_get_connection_handle(packet);
             hci_event_connection_complete_get_bd_addr(packet, g_current_addr);
@@ -960,30 +791,22 @@ void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type,
     }
 
     case HCI_EVENT_AUTHENTICATION_COMPLETE:
-        bt_debug_log_event(
-            BtDebugEvent::AuthComplete,
-            controller_kind_code(g_ble_controller_kind_hint),
-            hci_event_authentication_complete_get_status(packet),
-            hci_event_authentication_complete_get_connection_handle(packet));
         if (hci_event_authentication_complete_get_status(packet) ==
             ERROR_CODE_SUCCESS) {
             hci_send_cmd(&hci_set_connection_encryption,
                          hci_event_authentication_complete_get_connection_handle(packet),
                          1);
         } else {
-            gap_drop_link_key_for_bd_addr(g_current_addr);
+            // Preserve bonds on transient errors (e.g. connection timeout).
+            const uint8_t reason = hci_event_authentication_complete_get_status(packet);
+            if (reason == 0x05 || reason == 0x06) { // auth failure / key missing
+                gap_drop_link_key_for_bd_addr(g_current_addr);
+            }
             classic_hid_disconnect();
         }
         break;
 
     case HCI_EVENT_ENCRYPTION_CHANGE:
-        bt_debug_log_event(
-            BtDebugEvent::EncryptionChange,
-            controller_kind_code(g_ble_controller_kind_hint),
-            static_cast<uint16_t>(
-                (hci_event_encryption_change_get_status(packet) << 8u) |
-                hci_event_encryption_change_get_encryption_enabled(packet)),
-            hci_event_encryption_change_get_connection_handle(packet));
         if (hci_event_encryption_change_get_status(packet) == ERROR_CODE_SUCCESS &&
             hci_event_encryption_change_get_encryption_enabled(packet) != 0) {
             if (start_controller_kind_probe()) {
@@ -997,8 +820,6 @@ void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type,
         const uint8_t reason =
             hci_event_disconnection_complete_get_reason(packet);
         std::printf("[BT] Disconnected reason=0x%02x\n", reason);
-        bt_debug_log_event(BtDebugEvent::Disconnect,
-                           controller_kind_code(g_ble_controller_kind), reason);
         reset_connection_state();
         while (!queue_is_empty(&g_send_fifo)) {
             SendElement discarded{};
@@ -1019,15 +840,6 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
 {
     if (packet_type == L2CAP_DATA_PACKET) {
         if (channel == g_hid_interrupt_cid) {
-            if (!g_logged_first_interrupt_data) {
-                g_logged_first_interrupt_data = true;
-                const uint32_t first_bytes =
-                    (size > 0 ? packet[0] : 0) |
-                    ((size > 1 ? packet[1] : 0) << 8u);
-                bt_debug_log_event(BtDebugEvent::HidData,
-                                   controller_kind_code(g_ble_controller_kind),
-                                   size, first_bytes);
-            }
             const BtControllerKind report_kind =
                 kind_from_hid_report(packet, size);
             if (report_kind == BtControllerKind::Unknown &&
@@ -1047,16 +859,7 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
                 g_data_callback(ClassicHidChannel::Interrupt, packet, size);
             }
         } else if (channel == g_hid_control_cid) {
-            if (!g_logged_first_control_data) {
-                g_logged_first_control_data = true;
-                const uint32_t first_bytes =
-                    (size > 0 ? packet[0] : 0) |
-                    ((size > 1 ? packet[1] : 0) << 8u);
-                bt_debug_log_event(BtDebugEvent::HidData,
-                                   controller_kind_code(g_ble_controller_kind),
-                                   size, first_bytes | 0x80000000u);
-            }
-            set_controller_kind(kind_from_hid_report(packet, size));
+            // Feature replies are not input reports and can reuse report IDs.
             if (g_data_callback != nullptr) {
                 g_data_callback(ClassicHidChannel::Control, packet, size);
             }
@@ -1074,11 +877,6 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
         const uint16_t psm = l2cap_event_channel_opened_get_psm(packet);
         const uint16_t local_cid =
             l2cap_event_channel_opened_get_local_cid(packet);
-        bt_debug_log_event(
-            BtDebugEvent::L2capOpen,
-            controller_kind_code(g_ble_controller_kind_hint),
-            static_cast<uint16_t>((status << 8u) | (psm & 0xffu)),
-            (static_cast<uint32_t>(psm) << 16u) | local_cid);
         if (psm == PSM_HID_CONTROL) {
             g_hid_control_opening = false;
         } else if (psm == PSM_HID_INTERRUPT) {
@@ -1099,20 +897,7 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
         if (psm == PSM_HID_CONTROL) {
             g_hid_control_cid = local_cid;
             std::printf("[BT] HID control open cid=0x%04x\n", local_cid);
-            if (g_ble_controller_kind_hint == BtControllerKind::SwitchPro) {
-                set_controller_kind(BtControllerKind::SwitchPro);
-            } else if (g_ble_controller_kind_hint == BtControllerKind::DualSense) {
-                set_controller_kind(BtControllerKind::DualSense);
-            } else if (g_ble_controller_kind_hint == BtControllerKind::DualShock4) {
-                set_controller_kind(BtControllerKind::DualShock4);
-            } else if (g_ble_controller_kind_hint == BtControllerKind::Xbox) {
-                set_controller_kind(BtControllerKind::Xbox);
-            } else {
-                request_initial_features();
-            }
-            if (g_ble_controller_kind == BtControllerKind::DualShock4) {
-                request_dualshock4_features();
-            }
+            request_initial_features();
             if (g_local_acl_initiated) {
                 open_next_outgoing_hid_channel();
             } else {
@@ -1124,18 +909,12 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
             blacklist_remove(g_current_addr);
             gap_connectable_control(false);
             gap_discoverable_control(false);
+            // A missing PnP hint is possible on reconnect. Wait for a
+            // full 0x31 input before exposing an unidentified device to USB.
             if (g_ble_controller_kind_hint != BtControllerKind::Unknown) {
                 set_controller_kind(g_ble_controller_kind_hint);
-            } else {
-                set_controller_kind(BtControllerKind::DualSense);
             }
-            if (g_ble_controller_kind == BtControllerKind::DualSense) {
-                send_initial_output();
-            } else if (g_ble_controller_kind == BtControllerKind::DualShock4) {
-                send_dualshock4_initial_output();
-            } else if (g_ble_controller_kind == BtControllerKind::SwitchPro) {
-                send_switch_pro_init();
-            }
+            send_initial_output();
         }
         break;
     }
@@ -1146,9 +925,6 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
         const uint16_t psm = l2cap_event_incoming_connection_get_psm(packet);
         std::printf("[BT] Incoming L2CAP psm=0x%04x cid=0x%04x\n",
                     psm, local_cid);
-        bt_debug_log_event(BtDebugEvent::L2capIncoming,
-                           controller_kind_code(g_ble_controller_kind_hint), psm,
-                           local_cid);
         l2cap_accept_connection(local_cid);
         break;
     }
@@ -1156,8 +932,6 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
     case L2CAP_EVENT_CHANNEL_CLOSED: {
         const uint16_t local_cid =
             l2cap_event_channel_closed_get_local_cid(packet);
-        bt_debug_log_event(BtDebugEvent::L2capClosed,
-                           controller_kind_code(g_ble_controller_kind), local_cid);
         if (local_cid == g_hid_control_cid) {
             g_hid_control_cid = 0;
             g_hid_control_opening = false;
@@ -1173,7 +947,6 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
     }
 
     case L2CAP_EVENT_CAN_SEND_NOW: {
-        ++g_debug_counters.can_send_events;
         SendElement element{};
         if (queue_try_remove(&g_send_fifo, &element)) {
             uint8_t packet[kManualHidPacketSize]{};
@@ -1183,12 +956,8 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
                 static_cast<uint16_t>(element.len + 1u);
             const uint8_t status =
                 l2cap_send(g_hid_interrupt_cid, packet, packet_len);
-            g_debug_counters.last_l2cap_status = status;
             if (status != ERROR_CODE_SUCCESS) {
-                ++g_debug_counters.l2cap_send_fail;
                 std::printf("[BT] L2CAP send failed status=0x%02x\n", status);
-            } else {
-                ++g_debug_counters.l2cap_send_ok;
             }
         }
         if (!queue_is_empty(&g_send_fifo) && g_hid_interrupt_cid != 0) {
@@ -1204,6 +973,7 @@ void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type,
 
 } // namespace
 
+
 void classic_hid_register_data_callback(ClassicHidDataCallback callback)
 {
     g_data_callback = callback;
@@ -1214,8 +984,8 @@ bool classic_hid_init()
     queue_init(&g_send_fifo, sizeof(SendElement), kSendQueueDepth);
 
     l2cap_init();
-    ble_controller_hub_stack_init();
-    procon2_ble_stack_init();
+    // Keep LE peripheral support for Switch 2 wake, without central scans.
+    sm_init();
     sdp_init();
     sdp_client_init();
     l2cap_register_service(l2cap_packet_handler, PSM_HID_CONTROL, kMtuControl,
@@ -1251,7 +1021,7 @@ bool classic_hid_init()
 
 bool __not_in_flash_func(classic_hid_is_connected)()
 {
-    return g_hid_interrupt_cid != 0;
+    return g_hid_interrupt_cid != 0 && !g_hid_interrupt_opening;
 }
 
 BtControllerKind __not_in_flash_func(classic_hid_controller_kind)()
@@ -1269,79 +1039,26 @@ bool __not_in_flash_func(classic_hid_send_raw_output_report)(
     const uint8_t *report, std::size_t size)
 {
     if (g_hid_interrupt_cid == 0) {
-        ++g_debug_counters.enqueue_fail;
-        ++g_debug_counters.enqueue_not_ready;
         return false;
     }
     if (report == nullptr || size == 0 || size > kSendPacketSize) {
-        ++g_debug_counters.enqueue_fail;
-        ++g_debug_counters.enqueue_invalid;
         return false;
     }
-    count_report_bucket(report[0]);
 
     SendElement element{};
     element.len = static_cast<uint16_t>(size);
     std::memcpy(element.data, report, size);
 
     if (!queue_try_add(&g_send_fifo, &element)) {
-        ++g_debug_counters.enqueue_fail;
         return false;
     }
-    ++g_debug_counters.enqueue_ok;
     const uint8_t fifo_level = static_cast<uint8_t>(queue_get_level(&g_send_fifo));
-    if (fifo_level > g_debug_counters.fifo_high_water) {
-        g_debug_counters.fifo_high_water = fifo_level;
-    }
 
     if (fifo_level == 1) {
         l2cap_request_can_send_now_event(g_hid_interrupt_cid);
     }
 
     return true;
-}
-
-std::size_t classic_hid_debug_counters_report(uint8_t *out, std::size_t len)
-{
-    if (out == nullptr || len == 0) {
-        return 0;
-    }
-    std::memset(out, 0, len);
-    if (len >= 4u) {
-        out[0] = 'C';
-        out[1] = 'H';
-        out[2] = 'D';
-        out[3] = '1';
-    }
-    if (len > 4u) {
-        out[4] = 1;
-    }
-    if (len > 5u) {
-        out[5] = g_debug_counters.fifo_high_water;
-    }
-    if (len > 6u) {
-        out[6] = g_debug_counters.last_l2cap_status;
-    }
-    if (len > 7u) {
-        out[7] = static_cast<uint8_t>(g_ble_controller_kind);
-    }
-    put_u32_le(out, len, 8, g_debug_counters.enqueue_ok);
-    put_u32_le(out, len, 12, g_debug_counters.enqueue_fail);
-    put_u32_le(out, len, 16, g_debug_counters.enqueue_not_ready);
-    put_u32_le(out, len, 20, g_debug_counters.enqueue_invalid);
-    put_u32_le(out, len, 24, g_debug_counters.report_31);
-    put_u32_le(out, len, 28, g_debug_counters.report_32);
-    put_u32_le(out, len, 32, g_debug_counters.report_36);
-    put_u32_le(out, len, 36, g_debug_counters.report_other);
-    put_u32_le(out, len, 40, g_debug_counters.l2cap_send_ok);
-    put_u32_le(out, len, 44, g_debug_counters.l2cap_send_fail);
-    put_u32_le(out, len, 48, g_debug_counters.can_send_events);
-    return len;
-}
-
-void classic_hid_reset_debug_counters()
-{
-    g_debug_counters = {};
 }
 
 bool __not_in_flash_func(classic_hid_power_off_active_controller)()

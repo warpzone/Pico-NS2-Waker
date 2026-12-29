@@ -160,7 +160,7 @@ SwitchProInputReport build_switch_pro_input_report(const SwitchProState &state,
 
     out[0] = kSwitchProFullInputReportId;
     out[1] = packet_timer;
-    out[2] = 0x81u;
+    out[2] = state.battery_connection;
 
     uint8_t buttons[3]{};
     switch_pro_button_bytes(state.buttons, buttons);
@@ -203,7 +203,34 @@ void write_switch_pro_report_buttons(SwitchReport &report, uint32_t buttons)
 bool parse_switch_pro_input_report(const uint8_t *report, std::size_t size,
                                    SwitchProState &out)
 {
-    if (report == nullptr || size < 13u) {
+    if (report == nullptr || size == 0) return false;
+    if (report[0] == 0x3f) {
+        // Bluetooth simple mode: two button bytes, hat, four unsigned LE axes.
+        if (size < 12u) return false;
+        constexpr uint32_t bits[] = {
+            kNsB, kNsA, kNsY, kNsX, kNsL, kNsR, kNsZL, kNsZR,
+            kNsMinus, kNsPlus, kNsLeftStick, kNsRightStick, kNsHome, kNsCapture,
+        };
+        constexpr uint32_t hat[] = {
+            kNsUp, kNsUp | kNsRight, kNsRight, kNsRight | kNsDown,
+            kNsDown, kNsDown | kNsLeft, kNsLeft, kNsLeft | kNsUp,
+        };
+        SwitchProState simple{};
+        for (unsigned i = 0; i < 14; ++i) {
+            if (report[1 + i / 8] & (1u << (i % 8))) simple.buttons |= bits[i];
+        }
+        if (report[3] < 8) simple.buttons |= hat[report[3]];
+        auto axis = [&](unsigned offset) {
+            return (report[offset] >> 4) | (report[offset + 1] << 4);
+        };
+        simple.left_x = axis(4);
+        simple.left_y = std::min(4095, 4096 - axis(6));
+        simple.right_x = axis(8);
+        simple.right_y = std::min(4095, 4096 - axis(10));
+        out = simple;
+        return true;
+    }
+    if (size < 13u) {
         return false;
     }
     if (report[0] != kSwitchProFullInputReportId &&
@@ -212,13 +239,14 @@ bool parse_switch_pro_input_report(const uint8_t *report, std::size_t size,
     }
 
     SwitchProState parsed{};
+    parsed.battery_connection = report[2];
     parsed.buttons = parse_switch_pro_button_bytes(&report[3]);
     parsed.left_x = unpack_switch_stick12(&report[6], true);
     parsed.left_y = unpack_switch_stick12(&report[6], false);
     parsed.right_x = unpack_switch_stick12(&report[9], true);
     parsed.right_y = unpack_switch_stick12(&report[9], false);
 
-    if (size >= 49u) {
+    if (size >= 49u && report[0] == kSwitchProFullInputReportId) {
         parsed.has_imu = true;
         parsed.accel_x = read_i16_le(&report[13]);
         parsed.accel_y = read_i16_le(&report[15]);

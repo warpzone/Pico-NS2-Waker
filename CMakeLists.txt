@@ -14,22 +14,7 @@ project(switchbridge C CXX ASM)
 
 pico_sdk_init()
 
-include(FetchContent)
-
-set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
-set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
-set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
-set(OPUS_FIXED_POINT OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(opus
-    GIT_REPOSITORY https://github.com/xiph/opus.git
-    GIT_TAG v1.5.2
-)
-FetchContent_MakeAvailable(opus)
-
 add_library(switchbridge_core
-    src/dualshock4_output.cpp
-    src/dualshock4_report.cpp
     src/dualsense_output.cpp
     src/dualsense_report.cpp
     src/haptics.cpp
@@ -37,12 +22,14 @@ add_library(switchbridge_core
     src/persona_combo_filter.cpp
     src/procon2_handshake.cpp
     src/procon2_report.cpp
-    src/steam_controller.cpp
+    src/pro2_gamepad.cpp
+    src/renhdrum/dualsense_haptics.cpp
+    src/renhdrum/dualsense_bt_haptics.cpp
+    src/switch_haptics_input.cpp
     src/switch2_wake.cpp
     src/switch_identity.cpp
     src/switch_pro.cpp
     src/switch_usb.cpp
-    src/xbox_controller.cpp
 )
 
 target_include_directories(switchbridge_core PUBLIC
@@ -60,15 +47,10 @@ target_link_libraries(switchbridge_core PUBLIC
 
 add_executable(switchbridge
     src/bootsel_button.cpp
-    src/bt_debug_log.cpp
     src/controller_feedback.cpp
-    src/dualsense_audio.cpp
     src/classic_hid_bt.cpp
     src/main.cpp
-    src/procon2_ble.cpp
     src/ram_mem.c
-    src/ble_controller_hub.cpp
-    src/steam_controller_ble.cpp
     src/switch2_wake_runtime.cpp
     src/usb_descriptors.cpp
 )
@@ -76,32 +58,16 @@ add_executable(switchbridge
 set_source_files_properties(src/ram_mem.c PROPERTIES COMPILE_OPTIONS
     "-fno-builtin;-fno-tree-loop-distribute-patterns")
 
-add_custom_command(
-    OUTPUT ${CMAKE_BINARY_DIR}/opus_ram_relocate.stamp
-    COMMAND ${CMAKE_OBJCOPY}
-        --rename-section .text=.time_critical.opus_text
-        --rename-section .rodata=.time_critical.opus_rodata
-        --rename-section .rodata.str1.4=.time_critical.opus_strings
-        $<TARGET_FILE:opus>
-    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/opus_ram_relocate.stamp
-    DEPENDS $<TARGET_FILE:opus>
-    COMMENT "Relocate libopus text/rodata to RAM"
-    VERBATIM
-)
-add_custom_target(opus_ram_relocate ALL
-    DEPENDS ${CMAKE_BINARY_DIR}/opus_ram_relocate.stamp)
-add_dependencies(switchbridge opus_ram_relocate)
-
 target_link_libraries(switchbridge PRIVATE
     switchbridge_core
     pico_stdlib
+    pico_flash
     pico_cyw43_arch_poll
     pico_btstack_ble
     pico_btstack_classic
     pico_btstack_cyw43
     tinyusb_device
     tinyusb_board
-    opus
 )
 
 target_compile_definitions(switchbridge PRIVATE
@@ -161,9 +127,6 @@ relocate_to_ram(lib/tinyusb/src/device/usbd.c.o
 relocate_to_ram(lib/tinyusb/src/portable/raspberrypi/rp2040/dcd_rp2040.c.o
     ".text.dcd_edpt_xfer=.time_critical.dcd_edpt_xfer|.text.dcd_edpt_iso_activate=.time_critical.dcd_edpt_iso_activate"
     "Relocate TinyUSB RP2040 DCD transfer path to RAM")
-relocate_to_ram(lib/tinyusb/src/class/audio/audio_device.c.o
-    ".text.tud_audio_n_read=.time_critical.tud_audio_n_read|.text.tud_audio_n_write=.time_critical.tud_audio_n_write|.text.audiod_calc_tx_packet_sz.isra.0=.time_critical.audiod_calc_tx_packet_sz|.text.audiod_xfer_isr=.time_critical.audiod_xfer_isr"
-    "Relocate TinyUSB audio data path to RAM")
 relocate_to_ram(lib/tinyusb/src/class/hid/hid_device.c.o
     ".text.tud_hid_n_report=.time_critical.tud_hid_n_report|.text.tud_hid_n_ready=.time_critical.tud_hid_n_ready|.text.hidd_xfer_cb=.time_critical.hidd_xfer_cb"
     "Relocate TinyUSB HID report path to RAM")

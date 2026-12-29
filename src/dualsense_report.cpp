@@ -71,6 +71,15 @@ bool parse_dualsense_bt31_payload(const uint8_t *payload, std::size_t size,
     parsed.accel_z = read_le_i16(payload + 25);
     parsed.has_imu = true;
 
+    // DualSense status[0]: power state in the high nibble, 10% bins below.
+    const unsigned power = payload[52] >> 4;
+    const int level = payload[52] & 0x0f;
+    if (power == 2) {
+        parsed.battery = {100, false, true};
+    } else if (power <= 1 && level <= 10) {
+        parsed.battery = {level == 10 ? 100 : level * 10 + 5, power == 1, power == 1};
+    }
+
     parsed.headphones_connected = (payload[53] & 0x01u) != 0;
     parsed.mic_connected = (payload[53] & 0x02u) != 0;
     parsed.mic_muted = (payload[53] & 0x04u) != 0;

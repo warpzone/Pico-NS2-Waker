@@ -1,7 +1,6 @@
 #include "switch_bridge/haptics.h"
 
 #include <algorithm>
-#include <cmath>
 
 namespace switchbridge {
 
@@ -19,76 +18,15 @@ uint32_t q15_weight(uint32_t value, uint32_t percent)
     return (value * percent + 50u) / 100u;
 }
 
-uint8_t q15_to_u8(uint32_t value)
-{
-    value = q15_clamp(value);
-    return static_cast<uint8_t>((value * 255u + kQ15One / 2u) / kQ15One);
-}
-
-uint32_t q15_sqrt_mix(uint32_t value)
-{
-    value = q15_clamp(value);
-    const double unit = static_cast<double>(value) / static_cast<double>(kQ15One);
-    return static_cast<uint32_t>(std::sqrt(unit) * static_cast<double>(kQ15One) + 0.5);
-}
-
-uint32_t packet_delta_q15(const SwitchRumblePacket &current,
-                          const SwitchRumblePacket &previous,
-                          bool has_previous)
-{
-    if (!has_previous) {
-        return switch_rumble_amplitude_q15(current);
-    }
-
-    uint32_t sum = 0;
-    uint32_t peak = 0;
-    for (std::size_t i = 0; i < current.size(); ++i) {
-        const uint32_t diff = current[i] > previous[i] ?
-            static_cast<uint32_t>(current[i] - previous[i]) :
-            static_cast<uint32_t>(previous[i] - current[i]);
-        sum += diff;
-        peak = std::max(peak, diff);
-    }
-
-    const uint32_t sum_unit = (sum * kQ15One + 510u) / 1020u;
-    const uint32_t peak_unit = (peak * kQ15One + 127u) / 255u;
-    return q15_clamp(q15_weight(sum_unit, 70u) + q15_weight(peak_unit, 30u));
-}
-
-uint32_t body_unit_q15(uint32_t amplitude)
-{
-    constexpr uint32_t threshold = (kQ15One * 74u + 50u) / 100u;
-    if (amplitude <= threshold) {
-        return 0;
-    }
-
-    const uint32_t range = kQ15One - threshold;
-    const uint32_t unit = ((amplitude - threshold) * kQ15One + range / 2u) / range;
-    return q15_weight(q15_sqrt_mix(unit), 34u);
-}
-
-uint32_t pulse_unit_q15(uint32_t amplitude, uint32_t texture, uint32_t delta)
-{
-    uint32_t amp_tail = 0;
-    constexpr uint32_t amp_floor = (kQ15One * 18u + 50u) / 100u;
-    if (amplitude > amp_floor) {
-        amp_tail = amplitude - amp_floor;
-    }
-
-    return q15_clamp(q15_weight(delta, 160u) +
-                     q15_weight(amp_tail, 28u) +
-                     q15_weight(texture, 8u));
-}
-
 } // namespace
 
 bool switch_rumble_packet_is_silent(const SwitchRumblePacket &packet)
 {
     const bool all_zero =
         packet[0] == 0 && packet[1] == 0 && packet[2] == 0 && packet[3] == 0;
-    const bool neutral =
-        packet[0] == 0x00 && packet[1] == 0x01 &&
-        packet[2] == 0x40 && packet[3] == 0x40;
+    // Frequency may vary even at zero amplitude. The low band uses a 0x40 bias.
+    const bool neutral = (packet[1] & 0xfeu) == 0 &&
+                         (packet[2] & 0x80u) == 0 && packet[3] == 0x40;
     return all_zero || neutral;
 }
 
@@ -117,43 +55,106 @@ uint32_t switch_rumble_texture_q15(const SwitchRumblePacket &packet)
     return q15_clamp(q15_weight(high_unit, 65u) + q15_weight(low_unit, 35u));
 }
 
-HapticCommand SwitchRumbleTranslator::translate(const SwitchRumblePacket &left,
-                                                         const SwitchRumblePacket &right)
+namespace {
+
+// The two most significant bits distinguish absolute and compressed samples.
+// Track amplitude only: frequency commands must not inject motor energy.
+constexpr int kSilent = -256;
+
+int absolute_level(unsigned code)
 {
-    const bool left_silent = switch_rumble_packet_is_silent(left);
-    const bool right_silent = switch_rumble_packet_is_silent(right);
+    if (!code) return kSilent;
+    if (code < 16) return 8 * int(code) - 248;
+    if (code < 32) return 2 * int(code) - 158;
+    return int(code) - 127;
+}
 
-    const uint32_t left_amp = switch_rumble_amplitude_q15(left);
-    const uint32_t right_amp = switch_rumble_amplitude_q15(right);
-    const uint32_t left_texture = switch_rumble_texture_q15(left);
-    const uint32_t right_texture = switch_rumble_texture_q15(right);
-    const uint32_t left_delta = packet_delta_q15(left, previous_left_, has_previous_);
-    const uint32_t right_delta = packet_delta_q15(right, previous_right_, has_previous_);
+void update_band(int &level, unsigned command)
+{
+    if (!command) {
+        level = kSilent;
+    } else if (command <= 11) {
+        level = -16 * (int(command) - 1);
+    } else if (command >= 17) {
+        constexpr int deltas[] = {4, 1, 0, -1, -4};
+        level = std::clamp(level + deltas[(command - 17) / 3], kSilent, 0);
+    }
+}
 
-    previous_left_ = left;
-    previous_right_ = right;
-    has_previous_ = true;
+void decode_grip(const SwitchRumblePacket &p, int (&bands)[2], int (&peak)[2])
+{
+    const uint32_t word = uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+                          (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    const unsigned type = word >> 30;
+    auto sample = [&]() {
+        for (unsigned b = 0; b < 2; ++b) peak[b] = std::max(peak[b], bands[b]);
+    };
+    auto pair = [&](unsigned offset) {
+        update_band(bands[0], (word >> (offset + 5)) & 31);
+        update_band(bands[1], (word >> offset) & 31);
+        sample();
+    };
+    if (type == 0) {
+        bands[0] = bands[1] = kSilent;
+    } else if (type == 3 || (type == 2 && !(word & 1023)) ||
+               (type == 1 && !(word & 0xfffff))) {
+        for (unsigned i = 0; i < type; ++i) pair(20 - 10 * i);
+    } else if (type == 1 && !(word & 3)) {
+        bands[0] = absolute_level((word >> 23) & 127);
+        bands[1] = absolute_level((word >> 9) & 127);
+        sample();
+    } else {
+        const unsigned band = word & 1;
+        if (type == 2 || !(word & 4)) {
+            bands[band] = absolute_level((word >> 23) & 127);
+        }
+        if (type == 2) update_band(bands[1 - band], (word >> 18) & 31);
+        sample();
+        if (type == 2) {
+            pair(8);
+        } else {
+            pair(13);
+            pair(3);
+        }
+    }
+}
 
+uint8_t motor_strength(int level)
+{
+    // Suppress the bottom 1/32 of linear amplitude. Use a small fixed
+    // fractional octave table so the USB callback never calls exp2().
+    if (level <= -160) return 0;
+    constexpr uint16_t scale[] = {
+        65535,64131,62756,61411,60096,58807,57547,56314,
+        55108,53927,52771,51640,50535,49452,48392,47355,
+        46341,45348,44376,43425,42495,41584,40693,39821,
+        38968,38133,37316,36516,35734,34968,34219,33485
+    };
+    const unsigned attenuation = unsigned(-level);
+    const unsigned shift = 16 + attenuation / 32;
+    return uint8_t((255u * scale[attenuation % 32] + (1u << (shift - 1))) >> shift);
+}
+
+} // namespace
+
+HapticCommand SwitchRumbleTranslator::translate(const SwitchRumblePacket &left,
+                                                const SwitchRumblePacket &right)
+{
+    int peak[] = {kSilent, kSilent};
+    decode_grip(left, levels_[0], peak);
+    decode_grip(right, levels_[1], peak);
     HapticCommand out{};
-    if (!left_silent) {
-        out.left_motor = q15_to_u8(body_unit_q15(left_amp));
-        out.left_pulse = q15_to_u8(pulse_unit_q15(left_amp, left_texture, left_delta));
-    }
-    if (!right_silent) {
-        out.right_motor = q15_to_u8(body_unit_q15(right_amp));
-        out.right_pulse = q15_to_u8(pulse_unit_q15(right_amp, right_texture, right_delta));
-    }
-
-    out.active = out.left_motor != 0 || out.right_motor != 0 ||
-                 out.left_pulse != 0 || out.right_pulse != 0;
+    // DualSense compatibility rumble uses the left motor for bass and
+    // the right motor for treble, irrespective of the source grip.
+    out.left_motor = motor_strength(peak[0]);
+    out.right_motor = motor_strength(peak[1]);
+    out.active = out.left_motor || out.right_motor;
     return out;
 }
 
 void SwitchRumbleTranslator::reset()
 {
-    previous_left_.fill(0);
-    previous_right_.fill(0);
-    has_previous_ = false;
+    for (auto &grip : levels_) grip[0] = grip[1] = kSilent;
 }
 
 } // namespace switchbridge

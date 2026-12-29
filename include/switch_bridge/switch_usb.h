@@ -69,6 +69,7 @@ public:
     SwitchUsbOutputResult handle_output_report(const uint8_t *data,
                                                std::size_t size);
 
+    void reset_rumble() { rumble_translator_.reset(); }
     bool imu_enabled() const;
     bool vibration_enabled() const;
     uint8_t player_led_mask() const;
@@ -81,7 +82,7 @@ private:
     uint8_t player_led_mask_ = 0;
     uint8_t active_report_id_ = 0;
     bool imu_enabled_ = false;
-    bool vibration_enabled_ = false;
+    bool vibration_enabled_ = true;
 
     void handle_subcommand_state(uint8_t subcommand, const uint8_t *args,
                                  std::size_t args_size, SwitchUsbFeedback &feedback);

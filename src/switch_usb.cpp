@@ -420,19 +420,12 @@ SwitchUsbOutputResult SwitchUsbEmulator::handle_output_report(const uint8_t *dat
         if (size >= 2 && build_usb_response(data[1], result.reply)) {
             result.has_reply = true;
             if (data[1] == kSwitchUsbCmdReset) {
+                vibration_enabled_ = true;
                 active_report_id_ = 0;
             }
         }
         break;
     case kSwitchOutputSubcommand:
-        if (size >= 10) {
-            std::memcpy(result.feedback.left_rumble.data(), &data[2], 4);
-            std::memcpy(result.feedback.right_rumble.data(), &data[6], 4);
-            result.feedback.has_rumble = true;
-            result.feedback.haptics =
-                rumble_translator_.translate(result.feedback.left_rumble,
-                                             result.feedback.right_rumble);
-        }
         if (size >= 11) {
             const uint8_t subcommand = data[10];
             const uint8_t *args = size > 11 ? &data[11] : nullptr;
@@ -453,19 +446,31 @@ SwitchUsbOutputResult SwitchUsbEmulator::handle_output_report(const uint8_t *dat
         }
         break;
     case kSwitchOutputRumbleOnly:
-        if (size >= 10) {
-            std::memcpy(result.feedback.left_rumble.data(), &data[2], 4);
-            std::memcpy(result.feedback.right_rumble.data(), &data[6], 4);
-            result.feedback.has_rumble = true;
-            result.feedback.haptics =
-                rumble_translator_.translate(result.feedback.left_rumble,
-                                             result.feedback.right_rumble);
-        }
         break;
     default:
         break;
     }
 
+    // Apply the enable bit before processing any accompanying motor data.
+    const bool command = data[0] == kSwitchOutputSubcommand;
+    const bool disable = command && size >= 12 &&
+                         data[10] == kSwitchSubcmdEnableVibration && !vibration_enabled_;
+    if (disable || (data[0] == kSwitchOutputUsb && size >= 2 &&
+                    data[1] == kSwitchUsbCmdReset)) {
+        reset_rumble();
+        result.feedback.has_rumble = true;
+    } else if (vibration_enabled_ && size >= 10 &&
+               (command || data[0] == kSwitchOutputRumbleOnly)) {
+        auto &fb = result.feedback;
+        std::memcpy(fb.left_rumble.data(), data + 2, 4);
+        std::memcpy(fb.right_rumble.data(), data + 6, 4);
+        // Neutral padding on a control message must not truncate a game effect.
+        if (!command || !switch_rumble_packet_is_silent(fb.left_rumble) ||
+                        !switch_rumble_packet_is_silent(fb.right_rumble)) {
+            fb.has_rumble = true;
+            fb.haptics = rumble_translator_.translate(fb.left_rumble, fb.right_rumble);
+        }
+    }
     return result;
 }
 

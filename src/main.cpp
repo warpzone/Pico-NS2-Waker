@@ -1,29 +1,22 @@
+#include "switch_bridge/pro2_gamepad.h"
+#include "switch_bridge/switch_haptics_input.h"
+#include "switch_bridge/renhdrum_haptics.h"
 #include "switch_bridge/mapper.h"
 #include "switch_bridge/bootsel_button.h"
-#include "switch_bridge/bt_debug_log.h"
 #include "switch_bridge/controller_feedback.h"
-#include "switch_bridge/debug_flags.h"
-#include "switch_bridge/dualshock4_output.h"
-#include "switch_bridge/dualshock4_report.h"
-#include "switch_bridge/dualsense_audio.h"
 #include "switch_bridge/classic_hid_bt.h"
 #include "switch_bridge/dualsense_output.h"
 #include "switch_bridge/dualsense_report.h"
-#include "switch_bridge/procon2_ble.h"
 #include "switch_bridge/procon2_handshake.h"
 #include "switch_bridge/procon2_report.h"
 #include "switch_bridge/persona_combo_filter.h"
-#include "switch_bridge/steam_controller.h"
-#include "switch_bridge/ble_controller_hub.h"
-#include "switch_bridge/steam_controller_ble.h"
 #include "switch_bridge/switch_identity.h"
 #include "switch_bridge/switch_pro.h"
 #include "switch_bridge/switch_usb.h"
+#include "switch_bridge/switch2_wake.h"
 #include "switch_bridge/switch2_wake_runtime.h"
 #include "switch_bridge/usb_descriptors.h"
-#include "switch_bridge/xbox_controller.h"
 
-#include "btstack_tlv.h"
 #include "bsp/board_api.h"
 #include "cyw43.h"
 #include "pico/cyw43_arch.h"
@@ -32,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 
 using namespace switchbridge;
@@ -40,74 +34,29 @@ namespace {
 
 SwitchUsbEmulator g_switch_usb;
 DualSenseOutputState g_ds_output;
-DualShock4OutputState g_ds4_output;
 std::array<SwitchReport, 3> g_pending_reports{};
 uint8_t g_pending_count = 0;
 uint8_t g_ds_output_sequence = 0;
 uint32_t g_last_haptics_ms = 0;
 uint32_t g_last_ds_output_ms = 0;
-uint32_t g_last_ds4_output_ms = 0;
 bool g_ds_output_dirty = false;
-bool g_ds4_output_dirty = false;
-UsbAudioPersona g_usb_persona = UsbAudioPersona::HidOnly;
 bool g_usb_reconnect_pending = false;
 uint32_t g_usb_reconnect_at_ms = 0;
-bool g_debug_usb_mode = false;
-bool g_ds_mute_button_down = false;
-bool g_usb_unmounted = false;
-uint32_t g_usb_unmounted_since_ms = 0;
+Switch2WakeUsbState g_wake_usb_state;
 uint32_t g_last_ds_buttons = 0;
-uint32_t g_last_ds4_buttons = 0;
-uint32_t g_last_ns_buttons = 0;
-uint32_t g_last_steam_buttons = 0;
-uint32_t g_last_xbox_buttons = 0;
 bool g_home_wake_pending = false;
 uint32_t g_home_wake_pending_ms = 0;
+bool g_force_wake_pending = false;
 bool g_auto_wake_armed = false;
 uint32_t g_controller_connected_since_ms = 0;
-uint8_t g_switch2_report_counter = 0;
+SwitchHapticsDecoder g_haptics_decoder;
+DualSenseHaptics g_haptics;
+Pro2Motion g_motion;
 PersonaComboFilter g_persona_combo_filter;
-bool g_switch2_registration_active = false;
-bool g_switch2_registration_done = false;
-bool g_switch2_registration_finish_pending = false;
-bool g_switch2_registration_host_seen = false;
-bool g_switch2_registration_signal_seen = false;
-uint32_t g_switch2_registration_started_ms = 0;
-uint32_t g_switch2_registration_finish_at_ms = 0;
-SwitchReport g_procon_passthrough_report{};
-bool g_procon_passthrough_valid = false;
-uint32_t g_debug_log_read_offset = 0;
-HapticCommand g_xbox_haptics{};
-uint32_t g_last_xbox_output_ms = 0;
-bool g_xbox_output_dirty = false;
-XboxControllerInput g_xbox_input{};
-SteamTrackpadHapticState g_steam_trackpad_haptics{};
-SteamBackMappings g_steam_back_mappings = steam_back_default_mappings();
-SteamBackAssignmentState g_steam_back_assignment{};
-SteamControllerInput g_last_steam_input{};
-bool g_last_steam_input_valid = false;
-bool g_steam_back_mappings_loaded = false;
-bool g_steam_back_mappings_dirty = false;
-Procon2BackMappings g_procon2_back_mappings = procon2_back_default_mappings();
-Procon2BackAssignmentState g_procon2_back_assignment{};
-SwitchProState g_last_procon2_state{};
-bool g_last_procon2_state_valid = false;
-bool g_procon2_back_mappings_loaded = false;
-bool g_procon2_back_mappings_dirty = false;
 
-constexpr uint32_t kUsbUnmountDebounceMs = 1000;
+constexpr uint32_t kUsbInactiveDebounceMs = 1000;
 constexpr uint32_t kHomeWakePendingWindowMs = 3000;
-constexpr uint32_t kSteamBackMappingsTlvTag = 0x5354424bu; // ASCII 'STBK'
-constexpr uint32_t kProcon2BackMappingsTlvTag = 0x5032424bu; // ASCII 'P2BK'
-constexpr uint32_t kSwitch2RegistrationSignalTimeoutMs = 500;
-constexpr uint32_t kSwitch2RegistrationTimeoutMs = 12000;
-constexpr uint32_t kSwitch2RegistrationFinalizeGraceMs = 250;
 constexpr uint32_t kDualSensePowerOffCombo = kPsButton | kPsTriangle;
-constexpr uint32_t kSteamPowerOffCombo = kSteamBtnSteam | kSteamBtnY;
-constexpr uint8_t kDebugLogReadFeatureReportId = 0x7e;
-constexpr uint8_t kDebugLogControlFeatureReportId = 0x7f;
-constexpr uint8_t kDebugAudioCountersFeatureReportId = 0x7c;
-constexpr uint8_t kDebugClassicCountersFeatureReportId = 0x7d;
 
 void configure_switch_identity_from_radio()
 {
@@ -186,84 +135,108 @@ bool procon2_extract_console_addr_wire(const uint8_t *request,
     return true;
 }
 
-SwitchReport build_switch2_registration_input_report()
+bool pro2_mode()
 {
-    SwitchReport out{};
-    const SwitchProState &state = g_switch_usb.state();
-    uint8_t buttons[3]{};
-    // Switch 2 Pro report 0x09 uses the verbatim button bit layout, not the
-    // Switch Pro 1 (0x30) remap. Using the wrong packer made every button wrong
-    // in Switch 2 persona, so the console saw no usable input.
-    switch2_pro_button_bytes(state.buttons, buttons);
+    return usb_descriptors_controller_persona() == UsbControllerPersona::Switch2Pro;
+}
 
-    out[0] = 0x09u;
-    out[1] = g_switch2_report_counter++;
-    out[2] = 0x23u; // SC_SWITCH2_POWER_USB_FULL (USB powered / full battery).
-    std::memcpy(&out[3], buttons, sizeof(buttons));
-    pack_switch_stick12(&out[6], state.left_x, state.left_y);
-    pack_switch_stick12(&out[9], state.right_x, state.right_y);
-    // Switch 2 registration is button/stick/trigger only: no IMU or rumble
-    // feature lane is advertised, so byte 12 stays at the no-motion marker.
-    out[12] = 0x30u;
-    return out;
+struct LightbarColor {
+    uint8_t red;
+    uint8_t green;
+    uint8_t blue;
+};
+
+constexpr LightbarColor kProLightbarColor{0, 200, 80};
+constexpr LightbarColor kPro2LightbarColor{0, 80, 255};
+constexpr LightbarColor kBatteryHalfLightbarColor{255, 160, 0};
+constexpr LightbarColor kBatteryLowLightbarColor{255, 0, 0};
+
+void set_dualsense_lightbar_color(LightbarColor color)
+{
+    if (g_ds_output.set_lightbar_color(color.red, color.green, color.blue)) {
+        g_ds_output_dirty = true;
+    }
+}
+
+void set_mode_lightbar_color()
+{
+    set_dualsense_lightbar_color(pro2_mode() ? kPro2LightbarColor
+                                              : kProLightbarColor);
+}
+
+void update_dualsense_lightbar(const PlayStationInput &input)
+{
+    if (input.battery.percent >= 0 && input.battery.percent <= 30) {
+        set_dualsense_lightbar_color(kBatteryLowLightbarColor);
+    } else if (input.battery.percent <= 60 && input.battery.percent >= 0) {
+        set_dualsense_lightbar_color(kBatteryHalfLightbarColor);
+    } else {
+        set_mode_lightbar_color();
+    }
+}
+
+SwitchReport pro2_input()
+{
+    return g_motion.input(g_switch_usb.state(), time_us_32(), procon2_features());
+}
+
+void reset_gamepad()
+{
+    g_motion = {};
+    g_haptics = {};
+    g_pending_count = 0;
+    g_switch_usb.reset_rumble();
+    g_ds_output.clear_motors();
+    g_ds_output_dirty = true;
+    procon2_handshake_reset();
+}
+
+void disconnect_usb()
+{
+    g_wake_usb_state.disconnected(board_millis());
+    tud_disconnect();
 }
 
 void request_usb_reconnect(uint32_t delay_ms = 250u)
 {
-    tud_disconnect();
+    disconnect_usb();
     g_usb_reconnect_pending = true;
     g_usb_reconnect_at_ms = board_millis() + delay_ms;
 }
 
-// Switch into the Switch Pro 1 persona (normal gameplay use). Audio interfaces
-// follow whatever the DualSense currently has plugged into its 3.5mm jack.
+// Both USB controller personas expose HID only; USB audio is disabled.
 void select_switch_pro_persona()
 {
-    if (usb_descriptors_controller_persona() == UsbControllerPersona::SwitchPro) {
-        return;
-    }
+    if (!pro2_mode()) return;
+    reset_gamepad();
     usb_descriptors_set_controller_persona(UsbControllerPersona::SwitchPro);
-    g_usb_persona = classic_hid_controller_kind() == BtControllerKind::DualSense
-        ? dualsense_audio_desired_persona()
-        : UsbAudioPersona::HidOnly;
-    usb_descriptors_set_audio_persona(g_usb_persona);
+    set_mode_lightbar_color();
     request_usb_reconnect();
 }
 
-// Switch into the Switch 2 Pro persona (business-card / pairing exchange only).
-// Only the interfaces a genuine ProCon2 exposes are advertised: no DualSense
-// USB-audio interfaces at all.
 void select_switch2_pro_persona()
 {
-    const uint32_t now = board_millis();
-    const bool host_seen = tud_connected() || tud_mounted();
-    if (usb_descriptors_controller_persona() ==
-        UsbControllerPersona::Switch2ProRegistration) {
-        if (!g_switch2_registration_active) {
-            g_switch2_registration_active = true;
-            g_switch2_registration_done = false;
-            g_switch2_registration_finish_pending = false;
-            g_switch2_registration_host_seen = host_seen;
-            g_switch2_registration_signal_seen = false;
-            g_switch2_registration_started_ms = host_seen ? now : 0;
-            g_switch2_registration_finish_at_ms = 0;
-        }
-        return;
-    }
-    g_switch2_report_counter = 0;
-    g_switch2_registration_active = true;
-    g_switch2_registration_done = false;
-    g_switch2_registration_finish_pending = false;
-    g_switch2_registration_host_seen = host_seen;
-    g_switch2_registration_signal_seen = false;
-    g_switch2_registration_started_ms = host_seen ? now : 0;
-    g_switch2_registration_finish_at_ms = 0;
-    procon2_handshake_reset();
-    usb_descriptors_set_controller_persona(
-        UsbControllerPersona::Switch2ProRegistration);
-    g_usb_persona = UsbAudioPersona::HidOnly;
-    usb_descriptors_set_audio_persona(UsbAudioPersona::HidOnly);
+    reset_gamepad();
+    usb_descriptors_set_controller_persona(UsbControllerPersona::Switch2Pro);
+    set_mode_lightbar_color();
     request_usb_reconnect();
+}
+
+void handle_persona_combo_request(PersonaComboRequest request)
+{
+    switch (request) {
+    case PersonaComboRequest::SwitchPro:
+        select_switch_pro_persona();
+        break;
+    case PersonaComboRequest::Switch2Pro:
+        select_switch2_pro_persona();
+        break;
+    case PersonaComboRequest::ForceWake:
+        g_force_wake_pending = true;
+        break;
+    case PersonaComboRequest::None:
+        break;
+    }
 }
 
 void push_pending(const SwitchReport &report)
@@ -293,281 +266,14 @@ void __not_in_flash_func(send_report)(const SwitchReport &report)
     (void)tud_hid_report(report[0], report.data() + 1, report.size() - 1);
 }
 
-bool copy_switch_pro_full_report_from_bt(const uint8_t *data, std::size_t size,
-                                         SwitchReport &out)
-{
-    if (data == nullptr || size == 0) {
-        return false;
-    }
-
-    if (data[0] == 0xa1u) {
-        ++data;
-        --size;
-    }
-    if (size < 49u || data[0] != kSwitchProFullInputReportId) {
-        return false;
-    }
-
-    out.fill(0);
-    const std::size_t copy_len = std::min<std::size_t>(size, out.size());
-    std::memcpy(out.data(), data, copy_len);
-    return true;
-}
-
 bool bt_controller_is_dualsense()
 {
     return classic_hid_controller_kind() == BtControllerKind::DualSense;
 }
 
-bool bt_controller_is_dualshock4()
-{
-    return classic_hid_controller_kind() == BtControllerKind::DualShock4;
-}
-
-bool bt_controller_is_switch_pro()
-{
-    return classic_hid_controller_kind() == BtControllerKind::SwitchPro;
-}
-
-bool bt_controller_is_xbox()
-{
-    return classic_hid_controller_kind() == BtControllerKind::Xbox;
-}
-
 bool bt_controller_connected()
 {
-    return classic_hid_is_connected() || ble_controller_hub_is_connected() ||
-           procon2_ble_is_ready();
-}
-
-void finish_switch2_registration_attempt()
-{
-    g_switch2_registration_active = false;
-    g_switch2_registration_done = true;
-    g_switch2_registration_finish_pending = false;
-    g_switch2_registration_host_seen = false;
-    g_switch2_registration_signal_seen = false;
-    g_switch2_registration_finish_at_ms = 0;
-    g_pending_count = 0;
-
-    usb_descriptors_set_controller_persona(UsbControllerPersona::SwitchPro);
-    g_usb_persona = classic_hid_controller_kind() == BtControllerKind::DualSense
-        ? dualsense_audio_desired_persona()
-        : UsbAudioPersona::HidOnly;
-    usb_descriptors_set_audio_persona(g_usb_persona);
-    tud_disconnect();
-    g_usb_reconnect_pending = false;
-
-    if (bt_controller_connected()) {
-        request_usb_reconnect();
-    }
-}
-
-void schedule_switch2_registration_finish()
-{
-    g_switch2_registration_finish_pending = true;
-    g_switch2_registration_finish_at_ms =
-        board_millis() + kSwitch2RegistrationFinalizeGraceMs;
-}
-
-void note_switch2_registration_signal_seen()
-{
-    const uint32_t now = board_millis();
-    g_switch2_registration_signal_seen = true;
-    if (!g_switch2_registration_host_seen) {
-        g_switch2_registration_host_seen = true;
-        g_switch2_registration_started_ms = now;
-    }
-}
-
-void reset_steam_back_assignment_runtime()
-{
-    steam_back_assignment_reset(g_steam_back_assignment);
-    g_last_steam_input = {};
-    g_last_steam_input_valid = false;
-}
-
-void reset_procon2_back_assignment_runtime()
-{
-    procon2_back_assignment_reset(g_procon2_back_assignment);
-    g_last_procon2_state = {};
-    g_last_procon2_state_valid = false;
-}
-
-bool controller_mapping_tlv(const btstack_tlv_t *&tlv, void *&tlv_context)
-{
-    tlv = nullptr;
-    tlv_context = nullptr;
-    btstack_tlv_get_instance(&tlv, &tlv_context);
-    return tlv != nullptr;
-}
-
-uint32_t read_u32_le_main(const uint8_t *p)
-{
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8u) |
-           (static_cast<uint32_t>(p[2]) << 16u) |
-           (static_cast<uint32_t>(p[3]) << 24u);
-}
-
-void write_u32_le_main(uint8_t *p, uint32_t value)
-{
-    p[0] = static_cast<uint8_t>(value);
-    p[1] = static_cast<uint8_t>(value >> 8u);
-    p[2] = static_cast<uint8_t>(value >> 16u);
-    p[3] = static_cast<uint8_t>(value >> 24u);
-}
-
-void load_steam_back_mappings()
-{
-    if (g_steam_back_mappings_loaded) {
-        return;
-    }
-
-    const btstack_tlv_t *tlv = nullptr;
-    void *tlv_context = nullptr;
-    if (!controller_mapping_tlv(tlv, tlv_context)) {
-        return;
-    }
-    g_steam_back_mappings_loaded = true;
-
-    uint8_t raw[static_cast<std::size_t>(SteamBackButton::Count)]{};
-    const int len =
-        tlv->get_tag(tlv_context, kSteamBackMappingsTlvTag, raw, sizeof(raw));
-    if (len != static_cast<int>(sizeof(raw))) {
-        return;
-    }
-
-    SteamBackMappings loaded{};
-    for (std::size_t i = 0; i < loaded.size(); ++i) {
-        loaded[i] = static_cast<SteamBackAction>(raw[i]);
-    }
-    if (steam_back_mappings_valid(loaded)) {
-        g_steam_back_mappings = loaded;
-    }
-}
-
-void mark_steam_back_mappings_dirty()
-{
-    g_steam_back_mappings_dirty = true;
-}
-
-void persist_steam_back_mappings_if_dirty()
-{
-    if (!g_steam_back_mappings_dirty) {
-        return;
-    }
-
-    const btstack_tlv_t *tlv = nullptr;
-    void *tlv_context = nullptr;
-    if (!controller_mapping_tlv(tlv, tlv_context)) {
-        return;
-    }
-
-    uint8_t raw[static_cast<std::size_t>(SteamBackButton::Count)]{};
-    for (std::size_t i = 0; i < g_steam_back_mappings.size(); ++i) {
-        raw[i] = static_cast<uint8_t>(g_steam_back_mappings[i]);
-    }
-    (void)tlv->store_tag(tlv_context, kSteamBackMappingsTlvTag, raw,
-                         sizeof(raw));
-    g_steam_back_mappings_dirty = false;
-}
-
-void load_procon2_back_mappings()
-{
-    if (g_procon2_back_mappings_loaded) {
-        return;
-    }
-
-    const btstack_tlv_t *tlv = nullptr;
-    void *tlv_context = nullptr;
-    if (!controller_mapping_tlv(tlv, tlv_context)) {
-        return;
-    }
-    g_procon2_back_mappings_loaded = true;
-
-    constexpr std::size_t kRawSize =
-        static_cast<std::size_t>(Procon2BackButton::Count) * sizeof(uint32_t);
-    uint8_t raw[kRawSize]{};
-    const int len =
-        tlv->get_tag(tlv_context, kProcon2BackMappingsTlvTag, raw, sizeof(raw));
-    if (len != static_cast<int>(sizeof(raw))) {
-        return;
-    }
-
-    Procon2BackMappings loaded{};
-    for (std::size_t i = 0; i < loaded.size(); ++i) {
-        loaded[i] = read_u32_le_main(&raw[i * sizeof(uint32_t)]);
-    }
-    if (procon2_back_mappings_valid(loaded)) {
-        g_procon2_back_mappings = loaded;
-    }
-}
-
-void mark_procon2_back_mappings_dirty()
-{
-    g_procon2_back_mappings_dirty = true;
-}
-
-void persist_procon2_back_mappings_if_dirty()
-{
-    if (!g_procon2_back_mappings_dirty) {
-        return;
-    }
-
-    const btstack_tlv_t *tlv = nullptr;
-    void *tlv_context = nullptr;
-    if (!controller_mapping_tlv(tlv, tlv_context)) {
-        return;
-    }
-
-    constexpr std::size_t kRawSize =
-        static_cast<std::size_t>(Procon2BackButton::Count) * sizeof(uint32_t);
-    uint8_t raw[kRawSize]{};
-    for (std::size_t i = 0; i < g_procon2_back_mappings.size(); ++i) {
-        write_u32_le_main(&raw[i * sizeof(uint32_t)],
-                          g_procon2_back_mappings[i]);
-    }
-    (void)tlv->store_tag(tlv_context, kProcon2BackMappingsTlvTag, raw,
-                         sizeof(raw));
-    g_procon2_back_mappings_dirty = false;
-}
-
-void __not_in_flash_func(handle_xbox_input)(XboxControllerInput input)
-{
-    const uint32_t now = board_millis();
-    const PersonaComboFilterResult combo =
-        g_persona_combo_filter.process(input.buttons, kXboxBtnGuide,
-                                       kXboxBtnBack, now);
-    input.buttons = combo.buttons;
-    if (combo.request == PersonaComboRequest::SwitchPro) {
-        select_switch_pro_persona();
-    } else if (combo.request == PersonaComboRequest::Switch2Pro) {
-        select_switch2_pro_persona();
-    }
-
-    const bool capture_combo =
-        (input.buttons & (kXboxBtnBack | kXboxBtnMenu)) ==
-        (kXboxBtnBack | kXboxBtnMenu);
-    if (capture_combo) {
-        input.buttons &= ~(kXboxBtnBack | kXboxBtnMenu);
-    }
-
-    const bool home_down = (input.buttons & kXboxBtnGuide) != 0;
-    const bool home_edge =
-        home_down && (g_last_xbox_buttons & kXboxBtnGuide) == 0;
-    g_last_xbox_buttons = input.buttons;
-    if (home_edge) {
-        g_home_wake_pending = true;
-        g_home_wake_pending_ms = now;
-    }
-
-    g_procon_passthrough_valid = false;
-    SwitchProState state = map_xbox_to_switch(input);
-    if (capture_combo) {
-        state.buttons |= kNsCapture;
-    }
-    g_switch_usb.set_state(state);
+    return classic_hid_is_connected() && bt_controller_is_dualsense();
 }
 
 void __not_in_flash_func(on_classic_hid_data)(ClassicHidChannel channel,
@@ -578,82 +284,10 @@ void __not_in_flash_func(on_classic_hid_data)(ClassicHidChannel channel,
         return;
     }
 
-    if (bt_controller_is_switch_pro()) {
-        SwitchProState state{};
-        if (!parse_switch_pro_bt_report(data, size, state)) {
-            return;
-        }
-
-        const uint32_t now = board_millis();
-        const PersonaComboFilterResult combo =
-            g_persona_combo_filter.process(state.buttons, kNsHome, kNsCapture,
-                                           now);
-        state.buttons = combo.buttons;
-        if (combo.request == PersonaComboRequest::SwitchPro) {
-            select_switch_pro_persona();
-        } else if (combo.request == PersonaComboRequest::Switch2Pro) {
-            select_switch2_pro_persona();
-        }
-
-        const bool home_down = (state.buttons & kNsHome) != 0;
-        const bool home_edge = home_down && (g_last_ns_buttons & kNsHome) == 0;
-        g_last_ns_buttons = state.buttons;
-        if (home_edge) {
-            g_home_wake_pending = true;
-            g_home_wake_pending_ms = now;
-        }
-
-        SwitchReport raw_report{};
-        if (copy_switch_pro_full_report_from_bt(data, size, raw_report)) {
-            write_switch_pro_report_buttons(raw_report, state.buttons);
-            g_procon_passthrough_report = raw_report;
-            g_procon_passthrough_valid = true;
-        }
-        g_switch_usb.set_state(state);
-        return;
-    }
-
-    if (bt_controller_is_xbox()) {
-        if (!parse_xbox_bt_report(data, size, g_xbox_input)) {
-            return;
-        }
-        handle_xbox_input(g_xbox_input);
-        return;
-    }
-
-    if (bt_controller_is_dualshock4()) {
-        PlayStationInput input{};
-        if (!parse_dualshock4_bt_report(data, size, input)) {
-            return;
-        }
-
-        const uint32_t now = board_millis();
-        const PersonaComboFilterResult combo =
-            g_persona_combo_filter.process(input.buttons, now);
-        input.buttons = combo.buttons;
-        if (combo.request == PersonaComboRequest::SwitchPro) {
-            select_switch_pro_persona();
-        } else if (combo.request == PersonaComboRequest::Switch2Pro) {
-            select_switch2_pro_persona();
-        }
-
-        const bool home_down = (input.buttons & kPsButton) != 0;
-        const bool home_edge =
-            home_down && (g_last_ds4_buttons & kPsButton) == 0;
-        g_last_ds4_buttons = input.buttons;
-        if (home_edge) {
-            g_home_wake_pending = true;
-            g_home_wake_pending_ms = now;
-        }
-
-        g_procon_passthrough_valid = false;
-        g_switch_usb.set_state(map_playstation_to_switch(input));
-        return;
-    }
+    if (!bt_controller_is_dualsense()) return;
 
     if (size >= 4u && data[0] == 0xa1 && data[1] == 0x31 &&
         (data[2] & 0x02u) != 0) {
-        dualsense_audio_add_mic_frame(data + 4, size - 4u);
         return;
     }
 
@@ -666,11 +300,7 @@ void __not_in_flash_func(on_classic_hid_data)(ClassicHidChannel channel,
     const PersonaComboFilterResult combo =
         g_persona_combo_filter.process(input.buttons, now);
     input.buttons = combo.buttons;
-    if (combo.request == PersonaComboRequest::SwitchPro) {
-        select_switch_pro_persona();
-    } else if (combo.request == PersonaComboRequest::Switch2Pro) {
-        select_switch2_pro_persona();
-    }
+    handle_persona_combo_request(combo.request);
 
     const bool power_off_combo_down =
         (input.buttons & kDualSensePowerOffCombo) == kDualSensePowerOffCombo;
@@ -689,164 +319,10 @@ void __not_in_flash_func(on_classic_hid_data)(ClassicHidChannel channel,
     }
 
     const bool mute_button_down = (input.buttons & kPsMute) != 0;
-    if (mute_button_down && !g_ds_mute_button_down) {
-        const bool muted = dualsense_audio_toggle_mic_muted();
-        g_ds_output.set_mic_muted(muted);
-        g_ds_output_dirty = true;
-    }
-    g_ds_mute_button_down = mute_button_down;
-
-    dualsense_audio_update_status(input);
-    if (usb_descriptors_controller_persona() == UsbControllerPersona::SwitchPro &&
-        !g_switch2_registration_active &&
-        bt_controller_is_dualsense() &&
-        dualsense_audio_desired_persona() != g_usb_persona) {
-        g_usb_persona = dualsense_audio_desired_persona();
-        usb_descriptors_set_audio_persona(g_usb_persona);
-        request_usb_reconnect();
-    }
-
-    g_switch_usb.set_state(map_playstation_to_switch(input));
-}
-
-void __not_in_flash_func(on_ble_controller_data)(BleControllerKind kind,
-                                               const uint8_t *data,
-                                               std::size_t size)
-{
-    if (kind == BleControllerKind::Xbox) {
-        if (!parse_xbox_bt_report(data, size, g_xbox_input)) {
-            return;
-        }
-        handle_xbox_input(g_xbox_input);
-        return;
-    }
-
-    SteamControllerInput input{};
-    if (!parse_steam_controller_report(data, size, input)) {
-        return;
-    }
-
-    const uint32_t now = board_millis();
-    const PersonaComboFilterResult combo =
-        g_persona_combo_filter.process(input.buttons, kSteamBtnSteam,
-                                       kSteamBtnSteamMenu, now);
-    input.buttons = combo.buttons;
-    if (combo.request == PersonaComboRequest::SwitchPro) {
-        select_switch_pro_persona();
-    } else if (combo.request == PersonaComboRequest::Switch2Pro) {
-        select_switch2_pro_persona();
-    }
-
-    const bool power_off_combo_down =
-        (input.buttons & kSteamPowerOffCombo) == kSteamPowerOffCombo;
-    if (power_off_combo_down &&
-        (g_last_steam_buttons & kSteamPowerOffCombo) !=
-            kSteamPowerOffCombo) {
-        (void)steam_controller_ble_power_off();
-    }
-
-    load_steam_back_mappings();
-    const SteamControllerInput previous_input = g_last_steam_input;
-    const SteamBackAssignmentResult assignment =
-        steam_back_assignment_process(input,
-                                      g_last_steam_input_valid ? &previous_input
-                                                               : nullptr,
-                                      g_steam_back_mappings,
-                                      g_steam_back_assignment, now);
-    if (assignment.mapping_changed) {
-        mark_steam_back_mappings_dirty();
-    }
-    if (assignment.assignment_started) {
-        steam_controller_ble_pulse_trackpad_haptic(true, true);
-    }
-    if (assignment.consumed) {
-        g_last_steam_buttons = input.buttons;
-        g_last_steam_input = input;
-        g_last_steam_input_valid = true;
-        g_procon_passthrough_valid = false;
-        g_switch_usb.set_state(map_steam_to_switch(input,
-                                                   g_steam_back_mappings));
-        return;
-    }
-
-    const bool home_down = (input.buttons & kSteamBtnSteam) != 0;
-    const bool home_edge =
-        home_down && (g_last_steam_buttons & kSteamBtnSteam) == 0;
-    g_last_steam_buttons = input.buttons;
-    if (home_edge) {
-        g_home_wake_pending = true;
-        g_home_wake_pending_ms = now;
-    }
-
-    const SteamTrackpadHapticAction haptic_action =
-        update_steam_trackpad_haptics(input, g_steam_trackpad_haptics, now);
-    if (haptic_action.left_click) {
-        steam_controller_ble_pulse_trackpad_haptic(true, true);
-    } else if (haptic_action.left_tick) {
-        steam_controller_ble_pulse_trackpad_haptic(true, false);
-    }
-    if (haptic_action.right_click) {
-        steam_controller_ble_pulse_trackpad_haptic(false, true);
-    } else if (haptic_action.right_tick) {
-        steam_controller_ble_pulse_trackpad_haptic(false, false);
-    }
-
-    g_procon_passthrough_valid = false;
-    g_last_steam_input = input;
-    g_last_steam_input_valid = true;
-    g_switch_usb.set_state(map_steam_to_switch(input, g_steam_back_mappings));
-}
-
-void __not_in_flash_func(on_procon2_ble_data)(const SwitchProState &input_state)
-{
-    SwitchProState state = input_state;
-    const uint32_t now = board_millis();
-    const PersonaComboFilterResult combo =
-        g_persona_combo_filter.process(state.buttons, kNsHome, kNsCapture,
-                                       now);
-    state.buttons = combo.buttons;
-    if (combo.request == PersonaComboRequest::SwitchPro) {
-        select_switch_pro_persona();
-    } else if (combo.request == PersonaComboRequest::Switch2Pro) {
-        select_switch2_pro_persona();
-    }
-
-    load_procon2_back_mappings();
-    const SwitchProState previous_state = g_last_procon2_state;
-    const Procon2BackAssignmentResult assignment =
-        procon2_back_assignment_process(
-            state, g_last_procon2_state_valid ? &previous_state : nullptr,
-            g_procon2_back_mappings, g_procon2_back_assignment, now);
-    if (assignment.mapping_changed) {
-        mark_procon2_back_mappings_dirty();
-        controller_feedback_play(ControllerFeedbackCue::BackMapping);
-    }
-    if (assignment.assignment_started) {
-        controller_feedback_play(ControllerFeedbackCue::BackMapping);
-    }
-    if (assignment.consumed) {
-        g_last_ns_buttons = state.buttons;
-        g_last_procon2_state = state;
-        g_last_procon2_state_valid = true;
-        g_procon_passthrough_valid = false;
-        g_switch_usb.set_state(state);
-        return;
-    }
-
-    const bool home_down = (state.buttons & kNsHome) != 0;
-    const bool home_edge = home_down && (g_last_ns_buttons & kNsHome) == 0;
-    g_last_ns_buttons = state.buttons;
-    if (home_edge) {
-        g_home_wake_pending = true;
-        g_home_wake_pending_ms = now;
-    }
-
-    const SwitchProState raw_state = state;
-    procon2_apply_back_mappings(state, g_procon2_back_mappings);
-    g_last_procon2_state = raw_state;
-    g_last_procon2_state_valid = true;
-    g_procon_passthrough_valid = false;
-    g_switch_usb.set_state(state);
+    update_dualsense_lightbar(input);
+    auto mapped = map_playstation_to_switch(input);
+    if (pro2_mode() && mute_button_down) mapped.buttons |= kNsC;
+    g_switch_usb.set_state(mapped);
 }
 
 void __not_in_flash_func(apply_switch_feedback)(
@@ -856,80 +332,40 @@ void __not_in_flash_func(apply_switch_feedback)(
         return;
     }
 
-    if (feedback.haptics.active) {
-        g_ds_output.apply_haptics(feedback.haptics);
-        g_ds4_output.apply_haptics(feedback.haptics);
-        g_xbox_haptics = feedback.haptics;
-        g_last_haptics_ms = board_millis();
-    } else {
-        g_ds_output.clear_motors();
-        g_ds4_output.clear_motors();
-        g_xbox_haptics = {};
+    g_haptics.set_mode(DualSenseHapticsMode::Standard);
+    std::array<HapticSample, 3> samples{};
+    unsigned sample_count = 0;
+    if (g_haptics_decoder.decode_hd_rumble(
+            feedback.left_rumble.data(), feedback.right_rumble.data(),
+            samples, sample_count)) {
+        // Advance decoder state through the full packed report, then emit only
+        // its first sample, matching the Switch 1 vibration processor cadence.
+        if (sample_count) g_haptics.submit(samples[0]);
     }
+    // Switch Pro HD Rumble now uses the same DualSense waveform path as Pro 2.
+    g_ds_output.clear_motors();
     g_ds_output_dirty = true;
-    g_ds4_output_dirty = true;
-    g_xbox_output_dirty = true;
-}
-
-void __not_in_flash_func(forward_switch_output_to_bt_procon)(
-    const SwitchReport &report, std::size_t size)
-{
-    if (!bt_controller_is_switch_pro() || size == 0) {
-        return;
-    }
-    if (report[0] != kSwitchOutputSubcommand &&
-        report[0] != kSwitchOutputRumbleOnly) {
-        return;
-    }
-    (void)classic_hid_send_raw_output_report(report.data(), size);
 }
 
 void __not_in_flash_func(service_classic_hid_connection)()
 {
     static bool was_connected = false;
-    static BtControllerKind last_kind = BtControllerKind::Unknown;
-    const bool connected = classic_hid_is_connected();
-    const BtControllerKind kind = classic_hid_controller_kind();
-    ble_controller_hub_set_scan_suppressed(connected || procon2_ble_is_active());
-    if (connected == was_connected && kind == last_kind) {
-        return;
-    }
-
-    const BtControllerKind previous_kind = last_kind;
-    const bool became_connected = connected && !was_connected;
-    const bool became_identified =
-        connected && kind != BtControllerKind::Unknown &&
-        (became_connected || previous_kind == BtControllerKind::Unknown);
+    const bool connected = bt_controller_connected();
+    if (connected == was_connected) return;
     was_connected = connected;
-    last_kind = kind;
 
     if (!connected) {
-        dualsense_audio_set_connected(false);
         g_ds_output.reset();
-        g_ds4_output.reset();
-        g_xbox_haptics = {};
+        g_haptics_decoder.reset();
+        g_haptics.stop();
+        reset_gamepad();
         g_ds_output_dirty = false;
-        g_ds4_output_dirty = false;
-        g_xbox_output_dirty = false;
-        g_ds_mute_button_down = false;
         g_last_ds_buttons = 0;
-        g_last_ds4_buttons = 0;
-        g_last_ns_buttons = 0;
-        g_last_xbox_buttons = 0;
-        g_xbox_input = {};
-        g_procon_passthrough_valid = false;
         g_persona_combo_filter.reset();
-        if (ble_controller_hub_is_connected() || procon2_ble_is_ready()) {
-            return;
-        }
         g_auto_wake_armed = false;
         g_usb_reconnect_pending = false;
         usb_descriptors_set_controller_persona(UsbControllerPersona::SwitchPro);
-        g_usb_persona = UsbAudioPersona::HidOnly;
-        usb_descriptors_set_audio_persona(g_usb_persona);
-        if (!g_debug_usb_mode) {
-            tud_disconnect();
-        }
+        disconnect_usb();
 
         PlayStationInput neutral{};
         neutral.has_imu = true;
@@ -937,265 +373,68 @@ void __not_in_flash_func(service_classic_hid_connection)()
         return;
     }
 
-    if (became_connected) {
-        g_debug_usb_mode = false;
-        g_auto_wake_armed = true;
-        g_controller_connected_since_ms = board_millis();
-        request_usb_reconnect();
-    }
-
-    const bool dualsense_connected = kind == BtControllerKind::DualSense;
-    const bool dualshock4_connected = kind == BtControllerKind::DualShock4;
-    const bool xbox_connected = kind == BtControllerKind::Xbox;
-    dualsense_audio_set_connected(dualsense_connected);
-    g_ds_output.reset();
-    g_ds4_output.reset();
-    g_xbox_haptics = {};
-    g_ds_output.set_mic_muted(dualsense_audio_mic_muted());
-    g_ds_output_dirty = dualsense_connected;
-    g_ds4_output_dirty = dualshock4_connected;
-    g_xbox_output_dirty = false;
-    if (!dualsense_connected) {
-        g_ds_mute_button_down = false;
-        g_last_ds_buttons = 0;
-    }
-    if (!dualshock4_connected) {
-        g_last_ds4_buttons = 0;
-    }
-    if (!xbox_connected) {
-        g_last_xbox_buttons = 0;
-        g_xbox_input = {};
-    }
-    if (became_identified) {
-        controller_feedback_play(ControllerFeedbackCue::Connected);
-    }
-}
-
-void __not_in_flash_func(service_ble_controller_connection)()
-{
-    static bool was_connected = false;
-    static BleControllerKind last_kind = BleControllerKind::Unknown;
-    const bool connected = ble_controller_hub_is_connected();
-    const BleControllerKind kind = ble_controller_hub_controller_kind();
-    if (connected == was_connected && kind == last_kind) {
-        return;
-    }
-
-    const BleControllerKind previous_kind = last_kind;
-    const bool became_connected = connected && !was_connected;
-    const bool became_identified =
-        connected && kind != BleControllerKind::Unknown &&
-        (became_connected || previous_kind == BleControllerKind::Unknown);
-    was_connected = connected;
-    last_kind = kind;
-    if (kind != previous_kind) {
-        g_steam_trackpad_haptics = {};
-        reset_steam_back_assignment_runtime();
-    }
-
-    if (!connected) {
-        g_last_steam_buttons = 0;
-        g_last_xbox_buttons = 0;
-        g_xbox_input = {};
-        g_steam_trackpad_haptics = {};
-        reset_steam_back_assignment_runtime();
-        if (classic_hid_is_connected() || procon2_ble_is_ready()) {
-            return;
-        }
-        g_auto_wake_armed = false;
-        g_usb_reconnect_pending = false;
-        g_procon_passthrough_valid = false;
-        g_persona_combo_filter.reset();
-        usb_descriptors_set_controller_persona(UsbControllerPersona::SwitchPro);
-        g_usb_persona = UsbAudioPersona::HidOnly;
-        usb_descriptors_set_audio_persona(g_usb_persona);
-        if (!g_debug_usb_mode) {
-            tud_disconnect();
-        }
-
-        SwitchProState neutral{};
-        neutral.has_imu = true;
-        g_switch_usb.set_state(neutral);
-        return;
-    }
-
-    if (became_connected) {
-        g_debug_usb_mode = false;
-        g_auto_wake_armed = true;
-        g_controller_connected_since_ms = board_millis();
-        g_procon_passthrough_valid = false;
-        usb_descriptors_set_controller_persona(UsbControllerPersona::SwitchPro);
-        g_usb_persona = UsbAudioPersona::HidOnly;
-        usb_descriptors_set_audio_persona(g_usb_persona);
-        request_usb_reconnect();
-    }
-    if (became_identified) {
-        controller_feedback_play(ControllerFeedbackCue::Connected);
-    }
-}
-
-void __not_in_flash_func(service_procon2_ble_connection)()
-{
-    static bool was_ready = false;
-    const bool ready = procon2_ble_is_ready();
-    if (ready == was_ready) {
-        return;
-    }
-    was_ready = ready;
-
-    if (!ready) {
-        g_last_ns_buttons = 0;
-        reset_procon2_back_assignment_runtime();
-        g_procon_passthrough_valid = false;
-        if (classic_hid_is_connected() || ble_controller_hub_is_connected()) {
-            return;
-        }
-        g_auto_wake_armed = false;
-        g_usb_reconnect_pending = false;
-        g_persona_combo_filter.reset();
-        usb_descriptors_set_controller_persona(UsbControllerPersona::SwitchPro);
-        g_usb_persona = UsbAudioPersona::HidOnly;
-        usb_descriptors_set_audio_persona(g_usb_persona);
-        if (!g_debug_usb_mode) {
-            tud_disconnect();
-        }
-
-        SwitchProState neutral{};
-        neutral.has_imu = true;
-        g_switch_usb.set_state(neutral);
-        return;
-    }
-
-    g_debug_usb_mode = false;
     g_auto_wake_armed = true;
     g_controller_connected_since_ms = board_millis();
-    reset_procon2_back_assignment_runtime();
-    g_procon_passthrough_valid = false;
-    usb_descriptors_set_controller_persona(UsbControllerPersona::SwitchPro);
-    g_usb_persona = UsbAudioPersona::HidOnly;
-    usb_descriptors_set_audio_persona(g_usb_persona);
-    request_usb_reconnect();
-    controller_feedback_play(ControllerFeedbackCue::Connected);
+    select_switch2_pro_persona();
+    g_ds_output.reset();
+    set_mode_lightbar_color();
+    g_ds_output_dirty = true;
+    // No compatibility rumble cue while initializing native haptics.
 }
 
-void __not_in_flash_func(service_usb_mount_tracking)()
+void __not_in_flash_func(service_usb_wake_tracking)()
 {
-    const uint32_t now = board_millis();
-    if (tud_mounted()) {
-        g_usb_unmounted = false;
-        g_usb_unmounted_since_ms = 0;
-        return;
-    }
-
-    if (!g_usb_unmounted) {
-        g_usb_unmounted = true;
-        g_usb_unmounted_since_ms = now;
-    }
+    g_wake_usb_state.update(tud_mounted(), tud_suspended(), board_millis());
 }
 
 bool __not_in_flash_func(usb_sleep_candidate)(uint32_t now)
 {
-    return g_usb_unmounted && !g_usb_reconnect_pending &&
-           now - g_usb_unmounted_since_ms >= kUsbUnmountDebounceMs;
-}
-
-void __not_in_flash_func(service_switch2_registration_probe)()
-{
-    if (g_debug_usb_mode) {
-        return;
-    }
-
-    if (!g_switch2_registration_active) {
-        if (!g_switch2_registration_done && !g_usb_reconnect_pending) {
-            // One USB registration probe is allowed without a BT controller.
-            // Normal controller USB exposure still waits for bt_controller_connected().
-            select_switch2_pro_persona();
-        }
-        return;
-    }
-
-    const uint32_t now = board_millis();
-    if (!g_switch2_registration_host_seen &&
-        (tud_connected() || tud_mounted())) {
-        g_switch2_registration_host_seen = true;
-        g_switch2_registration_started_ms = now;
-    }
-
-    if (usb_descriptors_controller_persona() !=
-        UsbControllerPersona::Switch2ProRegistration) {
-        g_switch2_registration_active = false;
-        g_switch2_registration_done = true;
-        g_switch2_registration_finish_pending = false;
-        g_switch2_registration_host_seen = false;
-        g_switch2_registration_signal_seen = false;
-        g_switch2_registration_finish_at_ms = 0;
-        g_pending_count = 0;
-        return;
-    }
-
-    if (g_switch2_registration_finish_pending &&
-        static_cast<int32_t>(now - g_switch2_registration_finish_at_ms) >= 0) {
-        finish_switch2_registration_attempt();
-        return;
-    }
-
-    if (!g_switch2_registration_host_seen) {
-        return;
-    }
-
-    if (!g_switch2_registration_signal_seen &&
-        now - g_switch2_registration_started_ms >=
-            kSwitch2RegistrationSignalTimeoutMs) {
-        finish_switch2_registration_attempt();
-        return;
-    }
-
-    if (now - g_switch2_registration_started_ms >=
-        kSwitch2RegistrationTimeoutMs) {
-        finish_switch2_registration_attempt();
-    }
-}
-
-void __not_in_flash_func(start_switch2_registration_from_switch2_host)()
-{
-    if (!g_debug_usb_mode && !g_switch2_registration_active &&
-        !g_switch2_registration_done) {
-        select_switch2_pro_persona();
-    }
+    return g_wake_usb_state.sleep_candidate(now, g_usb_reconnect_pending,
+                                            kUsbInactiveDebounceMs);
 }
 
 void __not_in_flash_func(service_switch2_wake_policy)()
 {
     const uint32_t now = board_millis();
-    const bool mounted = tud_mounted();
+    const bool usb_active = g_wake_usb_state.active();
 
-    if (mounted) {
+    if (g_force_wake_pending) {
+        g_force_wake_pending = false;
+        if (switch2_wake_request(true)) {
+            g_home_wake_pending = false;
+            g_auto_wake_armed = false;
+        } else {
+            std::printf("[S2WK] Forced wake unavailable: no target or attempt busy\n");
+        }
+    }
+
+    if (usb_active) {
         g_home_wake_pending = false;
         g_auto_wake_armed = false;
     }
 
     if (g_home_wake_pending) {
-        if (mounted ||
+        if (usb_active ||
             now - g_home_wake_pending_ms > kHomeWakePendingWindowMs) {
             g_home_wake_pending = false;
-        } else if (usb_sleep_candidate(now) && switch2_wake_has_target()) {
+        } else if (usb_sleep_candidate(now) && switch2_wake_has_target() &&
+                   switch2_wake_request()) {
             g_home_wake_pending = false;
             g_auto_wake_armed = false;
-            (void)switch2_wake_request();
         }
     }
 
     if (g_auto_wake_armed && bt_controller_connected()) {
-        if (mounted) {
+        if (usb_active) {
             g_auto_wake_armed = false;
-        } else if (now - g_controller_connected_since_ms >= kUsbUnmountDebounceMs &&
-                   usb_sleep_candidate(now) && switch2_wake_has_target()) {
+        } else if (now - g_controller_connected_since_ms >= kUsbInactiveDebounceMs &&
+                   usb_sleep_candidate(now) && switch2_wake_has_target() &&
+                   switch2_wake_request()) {
             g_auto_wake_armed = false;
-            (void)switch2_wake_request();
         }
     }
 
-    switch2_wake_service(mounted);
+    switch2_wake_service(usb_active);
 }
 
 void __not_in_flash_func(service_dualsense_output)()
@@ -1207,13 +446,8 @@ void __not_in_flash_func(service_dualsense_output)()
     const uint32_t now = board_millis();
     if (g_ds_output.motors_active() && now - g_last_haptics_ms > 96u) {
         g_ds_output.clear_motors();
+        g_switch_usb.reset_rumble();
         g_ds_output_dirty = true;
-    }
-
-    if (dualsense_audio_speaker_active()) {
-        g_last_ds_output_ms = now;
-        g_ds_output_dirty = false;
-        return;
     }
 
     if (!g_ds_output_dirty &&
@@ -1221,6 +455,10 @@ void __not_in_flash_func(service_dualsense_output)()
         return;
     }
 
+    // Both Switch personas use the same DualSense waveform report path.
+    // Disable compatibility rumble for both, or Pro mode can leave that
+    // independent rumble path latched after the waveform stream goes silent.
+    g_ds_output.select_waveform_haptics();
     const DualSenseBtOutputReport report =
         g_ds_output.build_report(g_ds_output_sequence++);
     if (classic_hid_send_dualsense_output_report(report)) {
@@ -1229,66 +467,35 @@ void __not_in_flash_func(service_dualsense_output)()
     }
 }
 
-void __not_in_flash_func(service_dualshock4_output)()
+void pro2_command(const uint8_t *p, std::size_t n)
 {
-    if (!classic_hid_is_connected() || !bt_controller_is_dualshock4()) {
-        return;
-    }
-
-    const uint32_t now = board_millis();
-    if (g_ds4_output.motors_active() && now - g_last_haptics_ms > 96u) {
-        g_ds4_output.clear_motors();
-        g_ds4_output_dirty = true;
-    }
-
-    if (!g_ds4_output_dirty &&
-        (!g_ds4_output.motors_active() || now - g_last_ds4_output_ms < 20u)) {
-        return;
-    }
-
-    const DualShock4BtOutputReport report = g_ds4_output.build_report();
-    if (classic_hid_send_raw_output_report(report.data(), report.size())) {
-        g_last_ds4_output_ms = now;
-        g_ds4_output_dirty = false;
+    if (!(procon2_features() & 0x20)) {
+        g_haptics.stop();
+    } else if (n >= 9 && p[0] == 0x0a && p[1] == 0x91 && p[3] == 2) {
+        g_haptics.preset(p[8]);
     }
 }
 
-void __not_in_flash_func(service_xbox_output)()
+void service_waveform_haptics()
 {
-    if (!classic_hid_is_connected() || !bt_controller_is_xbox()) {
-        return;
-    }
-
-    const uint32_t now = board_millis();
-    if (g_xbox_haptics.active && now - g_last_haptics_ms > 96u) {
-        g_xbox_haptics = {};
-        g_xbox_output_dirty = true;
-    }
-
-    if (!g_xbox_output_dirty &&
-        (!g_xbox_haptics.active || now - g_last_xbox_output_ms < 20u)) {
-        return;
-    }
-
-    uint8_t report[kXboxRumbleReportSize]{};
-    const std::size_t len =
-        build_xbox_rumble_output(g_xbox_haptics, report, sizeof(report));
-    if (len != 0u &&
-        classic_hid_send_raw_output_report(report, len)) {
-        g_last_xbox_output_ms = now;
-        g_xbox_output_dirty = false;
+    if (!bt_controller_connected()) return;
+    if (!tud_mounted() || tud_suspended()) g_haptics.stop();
+    HapticFrame frame;
+    if (g_haptics.render(time_us_32(), g_ds_output_sequence, frame)) {
+        if (classic_hid_send_raw_output_report(frame.data(), frame.size()))
+            ++g_ds_output_sequence;
     }
 }
 
-void __not_in_flash_func(service_switch2_registration)()
+void __not_in_flash_func(service_pro2_commands)()
 {
     if (usb_descriptors_controller_persona() !=
-        UsbControllerPersona::Switch2ProRegistration) {
+        UsbControllerPersona::Switch2Pro) {
         return;
     }
 
     uint8_t request[64]{};
-    while (tud_vendor_available() > 0) {
+    while (tud_vendor_available() > 0 && tud_vendor_write_available() >= kProcon2ReplyMaxLen) {
         const uint32_t n = tud_vendor_read(request, sizeof(request));
         if (n == 0) {
             break;
@@ -1296,7 +503,6 @@ void __not_in_flash_func(service_switch2_registration)()
 
         uint8_t console_addr[6]{};
         if (procon2_extract_console_addr_wire(request, n, console_addr)) {
-            note_switch2_registration_signal_seen();
             switch2_wake_set_target_from_usb_pairing(console_addr);
         }
 
@@ -1305,14 +511,10 @@ void __not_in_flash_func(service_switch2_registration)()
         const Procon2Reply reply =
             procon2_build_reply(request, n, ctrl_addr_wire);
         if (reply.valid) {
-            note_switch2_registration_signal_seen();
+            pro2_command(request, n);
             (void)tud_vendor_write(reply.data.data(),
                                    static_cast<uint32_t>(reply.len));
             (void)tud_vendor_flush();
-        }
-        if (reply.pairing_finalized) {
-            schedule_switch2_registration_finish();
-            return;
         }
     }
 }
@@ -1331,22 +533,14 @@ void __not_in_flash_func(service_usb_reports)()
         return;
     }
 
-    if (g_switch2_registration_finish_pending &&
-        static_cast<int32_t>(now - g_switch2_registration_finish_at_ms) >= 0) {
-        finish_switch2_registration_attempt();
-        return;
-    }
-
-    if (now - last_input_ms < 8u) {
+    if (now - last_input_ms < (pro2_mode() ? 4u : 8u)) {
         return;
     }
 
     last_input_ms = now;
     if (usb_descriptors_controller_persona() ==
-        UsbControllerPersona::Switch2ProRegistration) {
-        send_report(build_switch2_registration_input_report());
-    } else if (bt_controller_is_switch_pro() && g_procon_passthrough_valid) {
-        send_report(g_procon_passthrough_report);
+        UsbControllerPersona::Switch2Pro) {
+        send_report(pro2_input());
     } else {
         send_report(g_switch_usb.build_input_report());
     }
@@ -1358,7 +552,7 @@ void __not_in_flash_func(service_usb_reconnect)()
         return;
     }
 
-    if (!bt_controller_connected() && !g_switch2_registration_active) {
+    if (!bt_controller_connected()) {
         g_usb_reconnect_pending = false;
         return;
     }
@@ -1372,39 +566,11 @@ void __not_in_flash_func(service_usb_reconnect)()
     g_usb_reconnect_pending = false;
 }
 
-void __not_in_flash_func(service_debug_usb_request)()
-{
-    if (!kEnableBtDebugTools) {
-        return;
-    }
-    if (!bootsel_button_debug_usb_requested()) {
-        return;
-    }
-
-    g_debug_usb_mode = true;
-    g_switch2_registration_active = false;
-    g_switch2_registration_done = true;
-    g_switch2_registration_finish_pending = false;
-    g_switch2_registration_host_seen = false;
-    g_switch2_registration_signal_seen = false;
-    g_switch2_registration_finish_at_ms = 0;
-    g_usb_reconnect_pending = false;
-    usb_descriptors_set_controller_persona(UsbControllerPersona::SwitchPro);
-    g_usb_persona = UsbAudioPersona::HidOnly;
-    usb_descriptors_set_audio_persona(g_usb_persona);
-    tud_connect();
-}
-
 void service_led()
 {
     static uint32_t last_ms = 0;
     static bool led = false;
     const uint32_t now = board_millis();
-    bool override_led = false;
-    if (bootsel_button_led_override(override_led)) {
-        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, override_led);
-        return;
-    }
 
     if (!bootsel_button_normal_led_enabled()) {
         led = false;
@@ -1434,32 +600,19 @@ void __no_inline_not_in_flash_func(app_loop)()
 {
     while (true) {
         bootsel_button_task();
-        if (bootsel_button_interaction_active()) {
-            continue;
-        }
-
-        service_debug_usb_request();
+        if (bootsel_button_interaction_active()) continue;
         cyw43_arch_poll();
         tud_task();
-        service_usb_mount_tracking();
-        procon2_ble_service(board_millis());
-        ble_controller_hub_service(board_millis());
+        service_usb_wake_tracking();
         service_classic_hid_connection();
-        service_ble_controller_connection();
-        service_procon2_ble_connection();
-        service_switch2_registration_probe();
         service_switch2_wake_policy();
-        dualsense_audio_loop(g_ds_output, g_ds_output_sequence);
         service_dualsense_output();
-        service_dualshock4_output();
-        service_xbox_output();
         controller_feedback_service(board_millis());
-        service_switch2_registration();
+        service_pro2_commands();
+        service_waveform_haptics();
         service_usb_reports();
         service_usb_reconnect();
         classic_hid_persist_blacklist_if_dirty();
-        persist_steam_back_mappings_if_dirty();
-        persist_procon2_back_mappings_if_dirty();
         service_led();
     }
 }
@@ -1474,7 +627,7 @@ int main()
         .speed = TUSB_SPEED_FULL,
     };
     tusb_init(BOARD_TUD_RHPORT, &dev_init);
-    tud_disconnect();
+    disconnect_usb();
     board_init_after_tusb();
 
     if (cyw43_arch_init() != 0) {
@@ -1483,16 +636,10 @@ int main()
     configure_switch_identity_from_radio();
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
 
-    bt_debug_log_init();
     g_ds_output.reset();
-    g_ds4_output.reset();
     usb_descriptors_set_controller_persona(UsbControllerPersona::SwitchPro);
-    usb_descriptors_set_audio_persona(UsbAudioPersona::HidOnly);
-    dualsense_audio_init();
     switch2_wake_init();
     classic_hid_register_data_callback(on_classic_hid_data);
-    ble_controller_hub_register_data_callback(on_ble_controller_data);
-    procon2_ble_register_data_callback(on_procon2_ble_data);
 
     PlayStationInput neutral{};
     neutral.has_imu = true;
@@ -1506,6 +653,16 @@ int main()
     return 0;
 }
 
+extern "C" void tud_mount_cb()
+{
+    g_wake_usb_state.mounted();
+}
+
+extern "C" void tud_umount_cb()
+{
+    g_wake_usb_state.disconnected(board_millis());
+}
+
 extern "C" uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
                                            hid_report_type_t report_type,
                                            uint8_t *buffer, uint16_t reqlen)
@@ -1514,24 +671,6 @@ extern "C" uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
     if (buffer == nullptr) {
         return 0;
     }
-    if (kEnableBtDebugTools && report_type == HID_REPORT_TYPE_FEATURE &&
-        report_id == kDebugLogReadFeatureReportId) {
-        std::memset(buffer, 0xff, reqlen);
-        const uint16_t out_len = static_cast<uint16_t>(bt_debug_log_read(
-            g_debug_log_read_offset, buffer, reqlen));
-        g_debug_log_read_offset += out_len;
-        return reqlen;
-    }
-    if (kEnableBtDebugTools && report_type == HID_REPORT_TYPE_FEATURE &&
-        report_id == kDebugAudioCountersFeatureReportId) {
-        return static_cast<uint16_t>(
-            dualsense_audio_debug_counters_report(buffer, reqlen));
-    }
-    if (kEnableBtDebugTools && report_type == HID_REPORT_TYPE_FEATURE &&
-        report_id == kDebugClassicCountersFeatureReportId) {
-        return static_cast<uint16_t>(
-            classic_hid_debug_counters_report(buffer, reqlen));
-    }
     if (report_type != HID_REPORT_TYPE_INPUT) {
         return 0;
     }
@@ -1539,9 +678,10 @@ extern "C" uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
     SwitchReport report{};
     bool ok = false;
     if (usb_descriptors_controller_persona() ==
-        UsbControllerPersona::Switch2ProRegistration) {
+        UsbControllerPersona::Switch2Pro) {
         if (report_id == 0 || report_id == 0x09u || report_id == 0x05u) {
-            report = build_switch2_registration_input_report();
+            report = pro2_input();
+            if (report_id == 5) report[0] = 5;
             ok = true;
         }
     } else if (report_id == kSwitchProFullInputReportId || report_id == 0) {
@@ -1570,28 +710,6 @@ extern "C" void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                                        uint8_t const *buffer, uint16_t bufsize)
 {
     (void)instance;
-    if (kEnableBtDebugTools && report_type == HID_REPORT_TYPE_FEATURE &&
-        report_id == kDebugLogControlFeatureReportId) {
-        if (buffer != nullptr && bufsize >= 4u) {
-            g_debug_log_read_offset =
-                static_cast<uint32_t>(buffer[0]) |
-                (static_cast<uint32_t>(buffer[1]) << 8u) |
-                (static_cast<uint32_t>(buffer[2]) << 16u) |
-                (static_cast<uint32_t>(buffer[3]) << 24u);
-            if (g_debug_log_read_offset > bt_debug_log_size()) {
-                g_debug_log_read_offset = bt_debug_log_size();
-            }
-            if (bufsize >= 5u && buffer[4] == 1u) {
-                bt_debug_log_clear();
-                g_debug_log_read_offset = 0;
-            }
-            if (bufsize >= 6u && buffer[5] == 1u) {
-                dualsense_audio_reset_debug_counters();
-                classic_hid_reset_debug_counters();
-            }
-        }
-        return;
-    }
     if (report_type != HID_REPORT_TYPE_OUTPUT || buffer == nullptr || bufsize == 0) {
         return;
     }
@@ -1609,11 +727,22 @@ extern "C" void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     }
 
     if (usb_descriptors_controller_persona() ==
-        UsbControllerPersona::Switch2ProRegistration) {
+        UsbControllerPersona::Switch2Pro) {
+        if (size && report[0] == 2 && (size < 2 || report[1] != 0x91)) {
+            const bool enabled = procon2_features() & 0x20;
+            g_haptics.set_mode(DualSenseHapticsMode::Switch2Mode2);
+            std::array<HapticSample, 3> samples{};
+            unsigned sample_count = 0;
+            const bool accepted = enabled && g_haptics_decoder.decode_hd_rumble2(
+                report.data(), size, samples, sample_count);
+            if (accepted) {
+                g_haptics.submit_sequence(samples.data(), sample_count);
+            }
+            return;
+        }
         uint8_t console_addr[6]{};
         if (procon2_extract_console_addr_wire(report.data(), size,
                                               console_addr)) {
-            note_switch2_registration_signal_seen();
             switch2_wake_set_target_from_usb_pairing(console_addr);
         }
         uint8_t ctrl_addr_wire[6]{};
@@ -1621,7 +750,7 @@ extern "C" void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
         const Procon2Reply reply =
             procon2_build_reply(report.data(), size, ctrl_addr_wire);
         if (reply.valid) {
-            note_switch2_registration_signal_seen();
+            pro2_command(report.data(), size);
             SwitchReport hid_reply{};
             // HID output reports cap at the 64-byte SwitchReport. The few
             // larger ProCon2 replies (SPI flash reads) only arrive over the
@@ -1632,27 +761,16 @@ extern "C" void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                       hid_reply.begin());
             push_pending(hid_reply);
         }
-        if (reply.pairing_finalized) {
-            schedule_switch2_registration_finish();
-        }
         return;
     }
 
     const SwitchUsbOutputResult result =
         g_switch_usb.handle_output_report(report.data(), size);
-    forward_switch_output_to_bt_procon(report, size);
     if (result.has_switch2_console_addr) {
         switch2_wake_set_target_from_usb_pairing(
             result.switch2_console_addr_wire);
-        start_switch2_registration_from_switch2_host();
     }
-    if (procon2_ble_is_ready()) {
-        (void)procon2_ble_send_switch_feedback(result.feedback);
-    } else if (ble_controller_hub_is_connected()) {
-        (void)ble_controller_hub_send_switch_feedback(result.feedback);
-    } else if (!bt_controller_is_switch_pro()) {
-        apply_switch_feedback(result.feedback);
-    }
+    apply_switch_feedback(result.feedback);
     if (result.has_reply) {
         push_pending(result.reply);
     }
@@ -1686,7 +804,7 @@ extern "C" bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
         return false;
     }
     if (usb_descriptors_controller_persona() !=
-        UsbControllerPersona::Switch2ProRegistration) {
+        UsbControllerPersona::Switch2Pro) {
         return false;
     }
     if (stage != CONTROL_STAGE_SETUP) {
@@ -1701,7 +819,6 @@ extern "C" bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
     if (request->bmRequestType_bit.direction == TUSB_DIR_IN) {
         if (request->bRequest == 0x03u && request->wValue == 0u &&
             request->wIndex == 0u) {
-            note_switch2_registration_signal_seen();
             // 64-byte device-info block, identical to the genuine ProCon2.
             static const uint8_t kVendorInfo03[64] = {
                 0x01u, 0x00u, 0x48u, 0x45u, 0x4bu, 0x31u, 0x30u, 0x30u,
@@ -1719,7 +836,6 @@ extern "C" bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
         }
         if (request->bRequest == 0x02u && request->wValue == 0u &&
             request->wIndex == 0u) {
-            note_switch2_registration_signal_seen();
             // 16-byte block whose tail carries the controller's own BD_ADDR
             // (same byte order as the 0x15/0x01 bulk business card), so the
             // address the console whitelists is the Pico's real BLE address.
@@ -1737,7 +853,6 @@ extern "C" bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
     // Vendor OUT: the console issues 0x04 (wValue 0x0276) with no data payload.
     if (request->bRequest == 0x04u && request->wValue == 0x0276u &&
         request->wLength == 0u) {
-        note_switch2_registration_signal_seen();
         return tud_control_status(rhport, request);
     }
     return false;

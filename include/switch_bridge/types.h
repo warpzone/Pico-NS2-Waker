@@ -65,6 +65,13 @@ enum class PlayStationDpad : uint8_t {
     Neutral = 8,
 };
 
+struct BatteryStatus {
+    // -1 means the input format does not provide a battery reading.
+    int percent = -1;
+    bool charging = false;
+    bool external_power = false;
+};
+
 struct PlayStationInput {
     uint8_t left_x = 128;
     uint8_t left_y = 128;
@@ -85,6 +92,7 @@ struct PlayStationInput {
     int16_t gyro_z = 0;
     bool has_imu = false;
 
+    BatteryStatus battery{};
     bool headphones_connected = false;
     bool mic_connected = false;
     bool mic_muted = false;
@@ -92,6 +100,8 @@ struct PlayStationInput {
 };
 
 struct SwitchProState {
+    // Preserve the USB adapter default for controllers without telemetry.
+    uint8_t battery_connection = 0x81;
     uint32_t buttons = 0;
     uint16_t left_x = 0x800;
     uint16_t left_y = 0x800;
